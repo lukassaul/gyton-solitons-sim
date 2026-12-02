@@ -69,28 +69,31 @@ REDSHIFT_CATALOGS = {
 def download(cfg: Config) -> None:
     from astropy.table import Table, vstack
     import astropy.units as u
-    from astroquery.vizier import Vizier
     from astroquery.xmatch import XMatch
 
     OUT.mkdir(exist_ok=True)
     gleam_path = OUT / "gleam_egc.fits"
     if not gleam_path.exists():
-        print("Downloading GLEAM EGC (VIII/100/gleamegc), ~307k rows ...")
-        v = Vizier(row_limit=-1, columns=["**"])
-        t = v.get_catalogs("VIII/100/gleamegc")[0]
+        t = _fetch_gleam()
         t.write(gleam_path, overwrite=True)
     gleam = Table.read(gleam_path)
     ra, dec = _radec_cols(gleam)
     print(f"GLEAM rows: {len(gleam)}  (RA/Dec columns: {ra}, {dec})")
+    print(f"Sub-band flux columns found: {len(flux_columns(gleam.colnames))}")
 
-    pos = Table({"gid": np.arange(len(gleam)), "ra": gleam[ra], "dec": gleam[dec]})
+    pos = Table({"gid": np.arange(len(gleam)),
+                 "ra": _filled(gleam[ra]), "dec": _filled(gleam[dec])})
     matches = []
     for name, (vtab, zcol) in REDSHIFT_CATALOGS.items():
         print(f"Cross-matching with {name} ({vtab}) within {cfg.match_radius_arcsec}\" ...")
+        parts = []
         try:
-            m = XMatch.query(cat1=pos, cat2=f"vizier:{vtab}",
-                             max_distance=cfg.match_radius_arcsec * u.arcsec,
-                             colRA1="ra", colDec1="dec")
+            for s in range(0, len(pos), 50000):      # chunk uploads to CDS XMatch
+                parts.append(XMatch.query(cat1=pos[s:s + 50000], cat2=f"vizier:{vtab}",
+                                          max_distance=cfg.match_radius_arcsec * u.arcsec,
+                                          colRA1="ra", colDec1="dec"))
+                print(f"  rows {s}-{min(s + 50000, len(pos))}: {len(parts[-1])} matches")
+            m = vstack(parts)
         except Exception as e:  # keep going with whatever catalogues work
             print(f"  failed: {e}")
             continue
@@ -98,7 +101,7 @@ def download(cfg: Config) -> None:
         if zc is None:
             print(f"  no redshift column found in {m.colnames}")
             continue
-        z = np.asarray(m[zc], float)
+        z = _filled(m[zc])
         if zc.lower() == "cz":
             z = z / 299792.458
         keep = np.isfinite(z) & (z > 0)
@@ -124,6 +127,42 @@ def download(cfg: Config) -> None:
     zs = np.array([best[g]["z"] for g in gids])
     np.savez(OUT / "redshifts.npz", gid=gids, z=zs)
     print(f"Saved {len(gids)} GLEAM sources with redshifts.")
+
+
+CDS_FTP = "https://cdsarc.cds.unistra.fr/ftp/cats/VIII/100/"
+
+
+def _fetch_gleam():
+    """GLEAM EGC: the CDS archive file first, VizieR as a fallback."""
+    from astropy.table import Table
+    from astropy.utils.data import download_file
+    print("Downloading GLEAM EGC from the CDS archive (VIII/100), ~307k rows ...")
+    try:
+        readme = download_file(CDS_FTP + "ReadMe", cache=True)
+        for name in ("gleamegc.dat.gz", "gleamegc.dat"):
+            try:
+                dat = download_file(CDS_FTP + name, cache=True, show_progress=True)
+                break
+            except Exception:
+                dat = None
+        if dat is None:
+            raise IOError("gleamegc.dat not found in the CDS archive")
+        return Table.read(dat, readme=readme, format="ascii.cds")
+    except Exception as e:
+        print(f"  CDS archive download failed ({e}); trying VizieR ...")
+    from astroquery.vizier import Vizier
+    v = Vizier(row_limit=-1, columns=["**"], timeout=600)
+    cats = v.get_catalogs("VIII/100")
+    keys = list(cats.keys())
+    print(f"  VizieR tables: {keys}")
+    key = next((k for k in keys if k.endswith("gleamegc")), keys[0])
+    return cats[key]
+
+
+def _filled(col):
+    """Masked column -> float array with NaN where masked."""
+    c = np.ma.asarray(col).astype(float)
+    return np.ma.filled(c, np.nan)
 
 
 def _radec_cols(t):
@@ -165,8 +204,8 @@ def load_spectra():
     if len(fc) < 15:
         sys.exit(f"Found only {len(fc)} sub-band flux columns: {list(fc)}")
     freqs = np.array(list(fc))
-    S = np.column_stack([np.asarray(gleam[c], float) for c, _ in fc.values()])
-    E = np.column_stack([np.asarray(gleam[e], float) for _, e in fc.values()])
+    S = np.column_stack([_filled(gleam[c]) for c, _ in fc.values()])
+    E = np.column_stack([_filled(gleam[e]) for _, e in fc.values()])
     r = np.load(OUT / "redshifts.npz")
     return freqs, S[r["gid"]], E[r["gid"]], r["z"]
 
@@ -368,6 +407,8 @@ def main():
     p.add_argument("--curved", action="store_true", help="include curvature in the reference fit")
     a = p.parse_args()
     cfg = Config(curved=a.curved)
+    if a.cmd == "analyse" and not (OUT / "redshifts.npz").exists():
+        sys.exit("No downloaded data in out/; run 'download' first and check it finished.")
     if a.cmd == "download":
         download(cfg)
     elif a.cmd == "analyse":
