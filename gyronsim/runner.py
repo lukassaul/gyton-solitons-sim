@@ -88,6 +88,12 @@ def run(cfg, resume=True, log=print):
             write_summary(done=step == n_steps)
             log(f"[{name}] step {step}/{n_steps}  {time.time() - t0:.1f}s")
     write_summary(done=True)
+    if cfg.get("viz", {}).get("history", True):
+        try:
+            from .viz import diagnostics
+            diagnostics.plot_history(summary_path)
+        except Exception as e:  # plotting must never kill a finished run
+            log(f"[{name}] history plot skipped: {e}")
     return state, history
 
 

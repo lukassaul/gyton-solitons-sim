@@ -21,6 +21,7 @@ The approach is to find stationary solutions directly, then simulate only to tes
 ```
 gyronsim/          package: runner, backends, solvers
 gyronsim/solvers/  one module per solver
+gyronsim/viz/      plots and VTK export (see below)
 configs/           TOML run configurations
 tests/             validation suite (pytest); must pass before any physics run
 runs/              run outputs (git-ignored except summaries)
@@ -38,3 +39,15 @@ python -m gyronsim.runner configs/example.toml
 A run writes checkpoints to `runs/<name>/` and resumes from the latest one if restarted. It ends with `summary.json` (conserved quantities and diagnostics over time). Push `summary.json` and the plots back; checkpoints stay local.
 
 Python 3.11+ (uses `tomllib`). numba is used when present, plain numpy otherwise.
+
+## Visualization (`gyronsim.viz`)
+
+| Module | Shows | Used from |
+|---|---|---|
+| `diagnostics` | conserved quantities as relative drift, other diagnostics over time; written automatically as `history.png` at the end of every run | all runs |
+| `validation` | numerical vs exact dispersion, damping against a predicted rate, convergence order | test suite, M3, M4 |
+| `fields` | (r, z) colour maps mirrored about the axis with flow streamlines; solution branches (stable solid, unstable dashed); eigenvalue spectra and growth rate vs m | M1, M2 |
+| `sphere` | the spin distribution rho(s_hat) at chosen points as Mollweide maps, from the l <= 2 moments, on a shared scale | M1, M4 |
+| `vtk` | 3D snapshots as binary VTK for ParaView (`apt install paraview`) or pyvista | M4, M5 |
+
+One style for every figure (`viz/style.py`): colour-blind-safe palette, viridis for magnitudes, a symmetric diverging map for signed deviations.
