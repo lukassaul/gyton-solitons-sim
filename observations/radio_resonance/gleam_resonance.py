@@ -307,14 +307,50 @@ def _run_tap(svc, query, maxrec):
             raise TimeoutError("TAP job exceeded 60 min")
         time.sleep(30)
     job.raise_if_error()
-    for attempt in range(1, 6):
+    url = job.result_uri
+    OUT.mkdir(exist_ok=True)
+    dest = OUT / f"tap_result_{abs(hash(query)) % 10**8}.vot"
+    _download_resumable(url, dest)
+    from astropy.io.votable import parse_single_table
+    print("    parsing ...", flush=True)
+    return parse_single_table(str(dest)).to_table()
+
+
+def _download_resumable(url, dest, attempts=10):
+    """Stream a URL to disk with read timeouts, progress, and Range resume."""
+    import time
+    import requests
+    for attempt in range(1, attempts + 1):
+        have = dest.stat().st_size if dest.exists() else 0
+        headers = {"Range": f"bytes={have}-"} if have else {}
         try:
-            print(f"    fetching result (attempt {attempt}) ...", flush=True)
-            return job.fetch_result().to_table()
+            with requests.get(url, stream=True, timeout=(15, 60), headers=headers) as r:
+                if have and r.status_code != 206:      # server ignored Range: restart
+                    have = 0
+                    dest.unlink(missing_ok=True)
+                if r.status_code == 416:               # already complete
+                    return
+                r.raise_for_status()
+                total = r.headers.get("Content-Length")
+                total = int(total) + have if total else None
+                mode = "ab" if have else "wb"
+                got, t0, last = have, time.time(), 0.0
+                with open(dest, mode) as f:
+                    for chunk in r.iter_content(1 << 20):
+                        f.write(chunk)
+                        got += len(chunk)
+                        if time.time() - last > 5:
+                            pct = f" / {total/1e6:.1f} MB" if total else ""
+                            print(f"    {got/1e6:.1f} MB{pct}", flush=True)
+                            last = time.time()
+                if total is None or got >= total:
+                    print(f"    downloaded {got/1e6:.1f} MB in {time.time()-t0:.0f} s")
+                    return
+                print(f"    connection ended at {got/1e6:.1f} MB; resuming")
         except Exception as e:
-            print(f"    fetch failed: {e}")
-            time.sleep(10 * attempt)
-    raise IOError("could not fetch TAP result after 5 attempts")
+            print(f"    attempt {attempt} interrupted: {e}")
+        time.sleep(min(5 * attempt, 30))
+    raise IOError(f"download failed after {attempts} attempts: {url}")
 
 
 def _save_table(t, path):
