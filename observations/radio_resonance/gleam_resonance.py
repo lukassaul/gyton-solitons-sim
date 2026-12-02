@@ -387,9 +387,16 @@ def _save_table(t, path):
 
 
 def _filled(col):
-    """Masked column -> float array with NaN where masked."""
-    c = np.ma.asarray(col).astype(float)
-    return np.ma.filled(c, np.nan)
+    """Masked column -> float array with NaN where masked (ignores odd fill values)."""
+    mask = np.ma.getmaskarray(col)
+    data = np.ma.getdata(col)
+    try:
+        out = np.array(data, dtype=float)
+    except (TypeError, ValueError):
+        out = np.array([float(v) if str(v).strip() not in ("", "?", "--", "None") else np.nan
+                        for v in data])
+    out[mask] = np.nan
+    return out
 
 
 def _radec_cols(t):
@@ -562,6 +569,56 @@ def analyse(cfg: Config, freqs=None, S=None, E=None, z=None, plot=True):
     return results
 
 
+def scan(cfg: Config, freqs=None, S=None, E=None, z=None, plot=True):
+    """Slope of residual vs redshift in each sub-band separately. The fit uses
+    every other band from 72 MHz up, excluding the tested band and its
+    neighbours within 10 MHz. A real line is localized; curvature evolution
+    is smooth across bands."""
+    if freqs is None:
+        freqs, S, E, z = load_spectra()
+    OUT.mkdir(exist_ok=True)
+    rows = []
+    for f in freqs:
+        neigh = tuple(float(g) for g in freqs if abs(g - f) <= 10 and g != f)
+        c = Config(**{**asdict(cfg), "fit_min_mhz": 70.0, "exclude_from_fit": neigh})
+        r, s_, ok = fit_residuals(freqs, S, E, c, (float(f),))
+        st = stack(z[ok], r[ok], s_[ok], np.array(cfg.z_bins), cfg.n_boot, cfg.seed)
+        t = trend(st)
+        rng = np.random.default_rng(cfg.seed + int(f))
+        st0 = stack(rng.permutation(z[ok]), r[ok], s_[ok], np.array(cfg.z_bins), cfg.n_boot, cfg.seed)
+        t0 = trend(st0)
+        rows.append(dict(freq=float(f), slope=t["b"], err=t["sb"],
+                         shuffled=t0["b"], shuffled_err=t0["sb"],
+                         n=int(sum(x["n"] for x in st))))
+        print(f"  {f:5.0f} MHz: slope {t['b']:+.4f} +/- {t['sb']:.4f}  ({t['b']/t['sb']:+.1f} sigma)"
+              f"   shuffled {t0['b']:+.4f} +/- {t0['sb']:.4f}")
+    sl = np.array([r["slope"] for r in rows]); er = np.array([r["err"] for r in rows])
+    sh = np.array([r["shuffled"] for r in rows]); she = np.array([r["shuffled_err"] for r in rows])
+    print(f"  scatter of slope/err across bands: {np.std(sl/er):.2f} (1 if errors are right);"
+          f" shuffled: {np.std(sh/she):.2f}")
+    with open(OUT / f"scan{'_curved' if cfg.curved else ''}.json", "w") as fh:
+        json.dump({"config": asdict(cfg), "bands": rows}, fh, indent=1, default=float)
+    if plot:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        fig, ax = plt.subplots(figsize=(7, 4))
+        x = [r["freq"] for r in rows]
+        ax.errorbar(x, 100 * sl, 100 * er, marker="o", ms=3, capsize=2, label="data")
+        ax.errorbar(np.array(x) + 1.5, 100 * sh, 100 * she, marker=".", ms=2, capsize=1,
+                    alpha=0.4, label="redshifts shuffled")
+        ax.axhline(0, color="k", lw=0.6)
+        for v in (78.5, 157.0):
+            ax.axvline(v, color="r", lw=0.6, ls=":")
+        ax.set_xlabel("sub-band (MHz)")
+        ax.set_ylabel("d(residual)/dz  [% per unit z]")
+        ax.set_title("Per-band slope vs redshift (a line is localized)")
+        ax.legend(fontsize=8)
+        fig.tight_layout()
+        fig.savefig(OUT / f"scan{'_curved' if cfg.curved else ''}.png", dpi=150)
+    return rows
+
+
 def _plot(results):
     import matplotlib
     matplotlib.use("Agg")
@@ -630,18 +687,20 @@ def selftest():
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("cmd", choices=["download", "analyse", "selftest"])
+    p.add_argument("cmd", choices=["download", "analyse", "scan", "selftest"])
     p.add_argument("--curved", action="store_true", help="include curvature in the reference fit")
     p.add_argument("--source", choices=["auto", "heasarc"], default="auto",
                    help="download route; 'heasarc' skips all CDS services")
     a = p.parse_args()
     cfg = Config(curved=a.curved)
-    if a.cmd == "analyse" and not (OUT / "redshifts.npz").exists():
+    if a.cmd in ("analyse", "scan") and not (OUT / "redshifts.npz").exists():
         sys.exit("No downloaded data in out/; run 'download' first and check it finished.")
     if a.cmd == "download":
         download(cfg, a.source)
     elif a.cmd == "analyse":
         analyse(cfg)
+    elif a.cmd == "scan":
+        scan(cfg)
     else:
         sys.exit(0 if selftest() else 1)
 
