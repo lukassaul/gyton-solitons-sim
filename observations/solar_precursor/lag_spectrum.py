@@ -101,7 +101,7 @@ def read_band(path, band):
     tim = get("TIMING_S")
     ok_mode = (mode == 2) | ((mode == 3) & (band == "rad1"))
     for a in (S, SP, Z):
-        a[(a <= 0) | ~np.isfinite(a) | (a > 1e-5) | ~ok_mode] = np.nan
+        a[(a <= 0) | ~np.isfinite(a) | (a > 1e20) | ~ok_mode] = np.nan
     tim[~np.isfinite(tim) | (np.abs(tim) > 300)] = 0.0
     xs = 0.5 * (S + SP)
     edges = EDGES[band]
@@ -134,6 +134,27 @@ def load_daylog():
 def save_daylog(log):
     OUT.mkdir(exist_ok=True)
     DAYLOG.write_text(json.dumps(log, indent=0, sort_keys=True))
+
+
+def diag_band(day, band):
+    """Print what reading one day of RAD1/RAD2 keeps and rejects."""
+    import cdflib
+    p = download(band, day)
+    if p is None:
+        print("no file"); return
+    c = cdflib.CDF(str(p))
+    mode = np.asarray(c.varget("RECEIVER_MODE")); cfgm = np.asarray(c.varget("SENSOR_CONFIG"))
+    S = np.asarray(c.varget("PSD_V2_S"), float); freq = np.asarray(c.varget("FREQUENCY"), float).ravel()
+    vals, cnts = np.unique(mode, return_counts=True)
+    print(f"{band} {day}: records {S.shape[0]}, channels {S.shape[1]}, freq {freq.min():.4g}..{freq.max():.4g} Hz")
+    print(f"  RECEIVER_MODE counts: {dict(zip(vals.tolist(), cnts.tolist()))}")
+    v, n = np.unique(cfgm, return_counts=True); print(f"  SENSOR_CONFIG counts: {dict(zip(v.tolist(), n.tolist()))}")
+    fin = S[np.isfinite(S) & (S > 0)]
+    if fin.size:
+        print(f"  PSD_V2_S positive finite: {fin.size}/{S.size}; percentiles 1/50/99: "
+              f"{np.percentile(fin, [1, 50, 99])}")
+    d = read_band(p, band)
+    print(f"  after read_band: finite fraction eS {np.isfinite(d['eS']).mean():.2f}, eZ {np.isfinite(d['eZ']).mean():.2f}")
 
 
 def fetch(start, end, keep_raw=False, days=None, force=False):
@@ -316,6 +337,7 @@ def lag_curves(w, band, on, pk, rho, cfg, taus, inject=None, fc=None, tmpl=None)
     box = BOX["rad1" if key == "r1" else "rad2"]
     nb = eZ.shape[1]
     X = np.full((nb, len(taus)), np.nan)
+    Y = np.full((nb, len(taus)), np.nan)
     for j in range(nb):
         if not np.isfinite(on[j]):
             continue
@@ -325,18 +347,20 @@ def lag_curves(w, band, on, pk, rho, cfg, taus, inject=None, fc=None, tmpl=None)
             sel = (t[:, j] > on[j] - L - 1.5 * box) & (t[:, j] < on[j] - L + 1.5 * box)
             eS[sel, j] += amp * pk[j]
         x = (eS[:, j] - rho[j] * eZ[:, j]) / pk[j]
+        y = eZ[:, j] / pk[j]                       # ordinary early emission (Z)
         # Subtract this burst's own pre-onset baseline, so a uniform offset
         # (activity before bursts that quiet windows lack) cancels; what remains
         # is extra power at particular lags.
-        ref = (t[:, j] >= on[j] - 1300) & (t[:, j] <= on[j] - cfg.gap) & np.isfinite(x)
+        ref = (t[:, j] >= on[j] - 1300) & (t[:, j] <= on[j] - cfg.gap) & np.isfinite(x) & np.isfinite(y)
         if ref.sum() < 5:
             continue
-        x = x - np.median(x[ref])
+        x = x - np.median(x[ref]); y = y - np.median(y[ref])
         for i, tau in enumerate(taus):
             c = on[j] - tau
-            sel = (np.abs(t[:, j] - c) <= box / 2) & np.isfinite(x)
+            sel = (np.abs(t[:, j] - c) <= box / 2) & np.isfinite(x) & np.isfinite(y)
             if sel.sum() >= 1 and c + box / 2 <= on[j] - cfg.gap:
-                X[j, i] = np.mean(x[sel])
+                X[j, i] = np.mean(x[sel]); Y[j, i] = np.mean(y[sel])
+    lag_curves.last_y = Y
     return X
 
 
@@ -369,12 +393,23 @@ def run(cfg, bursts, quiet, inject=None, label="run"):
         print(f"  {name}: bursts with a usable onset per band {cnt.tolist()} "
               f"(bands at {[round(f/1e3) for f in fc[k]]} kHz); finite data fraction {nfin:.2f}", flush=True)
     def stack(windows, use_params, inj):
-        per = {k: [] for k, _ in bands}
+        per = {k: [] for k, _ in bands}; pery = {k: [] for k, _ in bands}
         for w, prm in zip(windows, use_params):
             for k, _ in bands:
                 on, pk, rho = prm[k]
                 per[k].append(lag_curves(w, k, on, pk, rho, cfg, taus, inj, fc[k]))
-        return {k: trimmed(np.array(v), axis=0) for k, v in per.items()}
+                pery[k].append(lag_curves.last_y)
+        out_ = {}
+        for k, _ in bands:
+            Xs = trimmed(np.array(per[k]), axis=0); Ys = trimmed(np.array(pery[k]), axis=0)
+            R = np.full_like(Xs, np.nan); kap = np.full(Xs.shape[0], np.nan)
+            for j in range(Xs.shape[0]):           # remove the part of X that tracks ordinary emission
+                m = np.isfinite(Xs[j]) & np.isfinite(Ys[j])
+                if m.sum() >= 5 and np.sum(Ys[j][m] ** 2) > 0:
+                    kap[j] = np.sum(Xs[j][m] * Ys[j][m]) / np.sum(Ys[j][m] ** 2)
+                    R[j] = Xs[j] - kap[j] * Ys[j]
+            out_[k] = R; out_[k + "_X"] = Xs; out_[k + "_Y"] = Ys; out_[k + "_kappa"] = kap
+        return out_
     data = stack(bursts, params, inject)
     nulls = []
     for n in range(cfg.n_null):
@@ -404,23 +439,34 @@ def run(cfg, bursts, quiet, inject=None, label="run"):
             if len(terms) >= 3:
                 vals[i] = np.mean(terms)
         return vals
+    for k, name in (("r1", "RAD1"), ("r2", "RAD2")):
+        kap = data[k + "_kappa"]
+        if np.isfinite(kap).any():
+            print(f"  {name}: kappa (spin-plane-only excess per unit Z early emission) per band "
+                  f"{np.round(kap, 3).tolist()}")
     M = model_stat(data)
     MN = np.array([model_stat(nl) for nl in nulls])
+    MX = model_stat({k: data[k + "_X"] for k, _ in bands})
+    MXN = np.array([model_stat({k: nl[k + "_X"] for k, _ in bands}) for nl in nulls])
+    MY = model_stat({k: data[k + "_Y"] for k, _ in bands})
+    MYN = np.array([model_stat({k: nl[k + "_Y"] for k, _ in bands}) for nl in nulls])
     mu, sd = np.nanmean(MN, axis=0), np.nanstd(MN, axis=0, ddof=1) * infl
     sig = (M - mu) / sd
     nmax = np.nanmax((MN - mu) / sd, axis=1)
+    zx = lambda a, an: (a - np.nanmean(an, axis=0)) / (np.nanstd(an, axis=0, ddof=1) * infl)
+    sigX, sigY = zx(MX, MXN), zx(MY, MYN)
     print(f"\n[{label}] {len(bursts)} bursts, {len(quiet)} quiet windows, gap {cfg.gap:.0f} s")
-    print("   l_g (m)    model stat     null sd    sigma")
+    print("   l_g (m)   residual stat   null sd   sigma  |  raw X sigma | Z early (Y) sigma")
     for i in range(len(lg)):
-        flag = "  <--" if abs(sig[i]) > 3 else ""
-        print(f"  {lg[i]:9.3g}   {M[i]:+.2e}    {sd[i]:.2e}   {sig[i]:+5.1f}{flag}")
+        flag = "  <--" if abs(sig[i]) > 3 else "     "
+        print(f"  {lg[i]:9.3g}   {M[i]:+.2e}    {sd[i]:.2e}  {sig[i]:+5.1f}{flag} |  {sigX[i]:+5.1f}      | {sigY[i]:+5.1f}")
     best = int(np.nanargmax(sig))
     print(f"largest: {sig[best]:+.1f} sigma at l_g = {lg[best]:.3g} m; null maxima median "
           f"{np.nanmedian(nmax):+.1f}, worst {np.nanmax(nmax):+.1f}; fraction beating data "
           f"{np.mean(nmax >= sig[best]):.2f}")
     for k, name in (("r1", "RAD1"), ("r2", "RAD2")):
         s = out[k]["sig"]
-        if np.isfinite(s).any():
+        if np.isfinite(s).any() and np.nanmax(np.abs(s)) > 0:
             j, i = np.unravel_index(np.nanargmax(s), s.shape)
             print(f"  {name}: hottest cell {s[j, i]:+.1f} sigma at {fc[k][j]/1e3:.0f} kHz, tau = {taus[i]:.0f} s")
     res = dict(label=label, taus=taus.tolist(), lg=lg.tolist(), model=M.tolist(), model_sigma=sig.tolist(),
@@ -502,7 +548,8 @@ def selftest():
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("cmd", choices=["selftest", "screen", "fetch", "run"])
+    p.add_argument("cmd", choices=["selftest", "screen", "fetch", "run", "diag"])
+    p.add_argument("--from-log", action="store_true", help="re-fetch days in out/lag_days.json that had bursts")
     p.add_argument("--from-candidates", action="store_true", help="fetch only days in out/candidates.csv")
     p.add_argument("--force", action="store_true", help="re-fetch days already processed")
     p.add_argument("--start"); p.add_argument("--end"); p.add_argument("--keep-raw", action="store_true")
@@ -515,7 +562,15 @@ def main():
         sys.exit(0 if selftest() else 1)
     if a.cmd == "screen":
         screen(dt.date.fromisoformat(a.start), dt.date.fromisoformat(a.end or a.start)); return
+    if a.cmd == "diag":
+        d0 = dt.date.fromisoformat(a.start)
+        diag_band(d0, "rad1"); diag_band(d0, "rad2"); return
     if a.cmd == "fetch":
+        if a.from_log:
+            log = load_daylog()
+            days = sorted(dt.date(int(k[:4]), int(k[4:6]), int(k[6:])) for k, v in log.items()
+                          if v.get("bursts") or v.get("from_files"))
+            fetch(None, None, a.keep_raw, days=days, force=True); return
         if a.from_candidates:
             fetch(None, None, a.keep_raw, days=candidate_days(), force=a.force); return
         s = dt.date.fromisoformat(a.start); e = dt.date.fromisoformat(a.end or a.start)
