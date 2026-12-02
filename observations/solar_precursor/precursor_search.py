@@ -68,7 +68,7 @@ class Cfg:
     iso_after: float = 600.0
     harmonic: float = 2.0          # emission at harmonic of local plasma frequency
     min_lead: float = 60.0         # skip |L| below this (degenerate with the burst itself)
-    gap: float = 0.0               # exclude data within this many s before the burst onset
+    gap: float = 150.0             # exclude data within this many s before the burst onset (onset leakage)
     lg_grid: tuple = tuple(np.geomspace(30, 3e6, 31))
     n_null: int = 30
     n_bands: int = 24              # channels are averaged into this many log-spaced bands
@@ -516,7 +516,7 @@ def main():
     p.add_argument("--lg-max", type=float, default=3e6, help="largest trial l_g (m)")
     p.add_argument("--n-lg", type=int, default=31)
     p.add_argument("--tag", default="", help="suffix for output file names")
-    p.add_argument("--gap", type=float, default=0.0, help="exclude data within this many s before onset")
+    p.add_argument("--gap", type=float, default=150.0, help="exclude data within this many s before onset")
     a = p.parse_args()
     cfg = Cfg(harmonic=a.harmonic, gap=a.gap, lg_grid=tuple(np.geomspace(a.lg_min, a.lg_max, a.n_lg)))
     if a.cmd == "selftest":
