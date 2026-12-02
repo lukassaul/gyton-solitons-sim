@@ -216,7 +216,7 @@ def fetch(start, end, keep_raw=False, days=None, force=False):
                 if nq >= 4:
                     break
             nb_tot += nb; nq_tot += nq
-            log[tag] = {"bursts": [int(x) % 86400 for x in saved_t0], "quiet": nq}
+            log[tag] = {"bursts": [int(x) % 86400 for x in saved_t0], "quiet": nq, "v": 2}
             save_daylog(log)
             print(f"{tag}: {nb} bursts, {nq} quiet windows", flush=True)
             if not keep_raw:
@@ -568,8 +568,11 @@ def main():
     if a.cmd == "fetch":
         if a.from_log:
             log = load_daylog()
-            days = sorted(dt.date(int(k[:4]), int(k[4:6]), int(k[6:])) for k, v in log.items()
-                          if v.get("bursts") or v.get("from_files"))
+            burst_files = {Path(f).name.split("_")[1] for f in glob.glob(str(WIN / "burst_*.npz"))}
+            keys = sorted(k for k, v in log.items()
+                          if (v.get("bursts") or k in burst_files) and v.get("v") != 2)
+            print(f"re-fetching {len(keys)} burst days (days with no bursts and days already redone are skipped)")
+            days = [dt.date(int(k[:4]), int(k[4:6]), int(k[6:])) for k in keys]
             fetch(None, None, a.keep_raw, days=days, force=True); return
         if a.from_candidates:
             fetch(None, None, a.keep_raw, days=candidate_days(), force=a.force); return
