@@ -605,6 +605,7 @@ def selftest():
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("cmd", choices=["selftest", "screen", "fetch", "run", "diag"])
+    p.add_argument("--days-file", help="fetch the dates (YYYY-MM-DD, one per line) listed in this file")
     p.add_argument("--from-log", action="store_true", help="re-fetch days in out/lag_days.json that had bursts")
     p.add_argument("--from-candidates", action="store_true", help="fetch only days in out/candidates.csv")
     p.add_argument("--force", action="store_true", help="re-fetch days already processed")
@@ -622,6 +623,10 @@ def main():
         d0 = dt.date.fromisoformat(a.start)
         diag_band(d0, "rad1"); diag_band(d0, "rad2"); return
     if a.cmd == "fetch":
+        if a.days_file:
+            days = [dt.date.fromisoformat(l.strip()) for l in open(a.days_file)
+                    if l.strip() and not l.startswith("#")]
+            fetch(None, None, a.keep_raw, days=days, force=a.force); return
         if a.from_log:
             log = load_daylog()
             burst_files = {Path(f).name.split("_")[1] for f in glob.glob(str(WIN / "burst_*.npz"))}
