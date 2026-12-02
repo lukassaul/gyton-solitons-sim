@@ -525,8 +525,37 @@ def run(cfg, bursts, quiet, inject=None, label="run"):
         if np.isfinite(s).any() and np.nanmax(np.abs(s)) > 0:
             j, i = np.unravel_index(np.nanargmax(s), s.shape)
             print(f"  {name}: hottest cell {s[j, i]:+.1f} sigma at {fc[k][j]/1e3:.0f} kHz, tau = {taus[i]:.0f} s")
+    # ---- Amplitude limits per band and the (l_g, g) exclusion curve -------------------
+    # Prediction: A_f = g * R_f(l_g), R_f = (1/4) (k_T l_g)^(-3/2), k_T = 2 pi f / c, with g <= 1
+    # the share of the oscillation along the line of sight (beaming, cos theta).
+    cols = [(k, j) for k, _ in bands for j in range(len(fc[k]))]
+    fcol = np.array([fc[k][j] for k, j in cols])
+    sdA = np.nanstd(AN, axis=0, ddof=1) * infl
+    print("\n  per-band amplitude limits at large l_g (leads saturated), 95% one-sided:")
+    print("   band (kHz)   A          sd        A95       l_g reach for g=1 (km)")
+    A95 = np.maximum(AD[-1], 0) + 1.645 * sdA[-1]
+    for c, f in enumerate(fcol):
+        if np.isfinite(A95[c]):
+            reach = (3e8 / (2 * np.pi * f)) * (1 / (4 * A95[c])) ** (2 / 3) / 1e3
+            print(f"   {f/1e3:9.0f}   {AD[-1, c]:+.2e}  {sdA[-1, c]:.2e}  {A95[c]:.2e}   {reach:8.1f}")
+    Rm = 0.25 * (2 * np.pi * fcol[None, :] / 3e8 * lg[:, None]) ** -1.5
+    def gfit(A):
+        ok = np.isfinite(A) & (wv > 0)
+        num = np.where(ok, wv * Rm * np.where(ok, A, 0), 0).sum(-1)
+        den = np.where(ok, wv * Rm ** 2, 0).sum(-1)
+        return np.where(den > 0, num / np.maximum(den, 1e-300), np.nan)
+    gD, gN = gfit(AD), gfit(AN)
+    gsd = np.nanstd(gN, axis=0, ddof=1) * infl
+    g95 = np.maximum(gD, 0) + 1.645 * gsd
+    print("\n  exclusion: largest allowed g (share of oscillation along line of sight) vs l_g")
+    print("   l_g (m)     g_hat      g95")
+    for i in range(len(lg)):
+        if np.isfinite(g95[i]):
+            note = "  excluded for any g<=1" if g95[i] < 1 else ""
+            print(f"  {lg[i]:9.3g}   {gD[i]:+.2e}   {g95[i]:.2e}{note}")
     res = dict(label=label, taus=taus.tolist(), lg=lg.tolist(), model=M.tolist(), model_sigma=sig.tolist(),
-               null_max=nmax.tolist(), inject=inject,
+               null_max=nmax.tolist(), inject=inject, g95=g95.tolist(), g_hat=gD.tolist(),
+               band_f=fcol.tolist(), band_A95=A95.tolist(),
                bands={k: dict(fc=fc[k].tolist(), sig=np.nan_to_num(out[k]["sig"], nan=0).tolist())
                       for k, _ in bands})
     return res, out, taus, fc
