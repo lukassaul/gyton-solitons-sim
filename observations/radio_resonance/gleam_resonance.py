@@ -201,11 +201,10 @@ def _fetch_gleam(source="auto"):
             try:
                 print(f"  TAP {url} ...")
                 svc = pyvo.dal.TAPService(url)
-                job = svc.submit_job(f"SELECT * FROM {table}", maxrec=400000)
-                job.run()
-                job.wait(phases=["COMPLETED", "ERROR", "ABORTED"], timeout=1800)
-                job.raise_if_error()
-                t = job.fetch_result().to_table()
+                cols = _needed_columns(svc, table)
+                sel = ", ".join(cols) if cols else "*"
+                print(f"    requesting {len(cols) if cols else 'all'} columns")
+                t = _run_tap(svc, f"SELECT {sel} FROM {table}", maxrec=400000)
                 print(f"  got {len(t)} rows from {url}")
                 return t
             except Exception as e:
@@ -253,12 +252,8 @@ def _local_xmatch(pos, cfg):
                 if zc is None:
                     print(f"    no redshift column in {cols[:15]}")
                     continue
-                job = svc.submit_job(f"SELECT ra, dec, {zc} AS z FROM {tab} WHERE {zc} > 0",
-                                     maxrec=3_000_000)
-                job.run()
-                job.wait(phases=["COMPLETED", "ERROR", "ABORTED"], timeout=1800)
-                job.raise_if_error()
-                t = job.fetch_result().to_table()
+                t = _run_tap(svc, f"SELECT ra, dec, {zc} AS z FROM {tab} WHERE {zc} > 0",
+                             maxrec=3_000_000)
                 t.write(cache, overwrite=True)
             ra, dec, z = _filled(t["ra"]), _filled(t["dec"]), _filled(t["z"])
             ok = np.isfinite(ra) & np.isfinite(dec) & np.isfinite(z) & (z > 0)
@@ -271,6 +266,49 @@ def _local_xmatch(pos, cfg):
         except Exception as e:
             print(f"    {tab} failed: {e}")
     return out
+
+
+def _needed_columns(svc, table):
+    """Position and sub-band flux/error columns of the GLEAM table, from the
+    service's table metadata. Returns [] if the metadata can't be read."""
+    import time
+    name = table.strip('"')
+    try:
+        t0 = time.time()
+        res = svc.run_sync(f"SELECT column_name FROM TAP_SCHEMA.columns WHERE table_name = '{name}'")
+        names = [str(c) for c in res.to_table()["column_name"]]
+        print(f"    table has {len(names)} columns (metadata in {time.time()-t0:.0f} s)")
+    except Exception as e:
+        print(f"    could not read column list ({e}); requesting all columns")
+        return []
+    keep = [n for n in names if n.lower() in ("ra", "dec", "raj2000", "dej2000", "name", "gleam")]
+    fc = flux_columns(names)
+    for c, e in fc.values():
+        keep += [c, e]
+    if len(fc) < 15 or not any(n.lower() in ("ra", "raj2000") for n in keep):
+        print(f"    expected columns not found (fluxes: {len(fc)}); sample: {names[:30]}")
+        return []
+    return [f'"{n}"' if not n.isidentifier() else n for n in keep]
+
+
+def _run_tap(svc, query, maxrec):
+    """Async TAP query with a status line every 30 s; 60 min limit."""
+    import time
+    job = svc.submit_job(query, maxrec=maxrec)
+    job.run()
+    t0 = time.time()
+    while True:
+        phase = job.phase
+        print(f"    job {phase} after {time.time()-t0:.0f} s", flush=True)
+        if phase in ("COMPLETED", "ERROR", "ABORTED"):
+            break
+        if time.time() - t0 > 3600:
+            job.abort()
+            raise TimeoutError("TAP job exceeded 60 min")
+        time.sleep(30)
+    job.raise_if_error()
+    print("    fetching result ...", flush=True)
+    return job.fetch_result().to_table()
 
 
 def _filled(col):
