@@ -75,7 +75,7 @@ def download(cfg: Config, source: str = "auto") -> None:
     gleam_path = OUT / "gleam_egc.fits"
     if not gleam_path.exists():
         t = _fetch_gleam(source)
-        t.write(gleam_path, overwrite=True)
+        _save_table(t, gleam_path)
     gleam = Table.read(gleam_path)
     ra, dec = _radec_cols(gleam)
     print(f"GLEAM rows: {len(gleam)}  (RA/Dec columns: {ra}, {dec})")
@@ -254,7 +254,7 @@ def _local_xmatch(pos, cfg):
                     continue
                 t = _run_tap(svc, f"SELECT ra, dec, {zc} AS z FROM {tab} WHERE {zc} > 0",
                              maxrec=3_000_000)
-                t.write(cache, overwrite=True)
+                _save_table(t, cache)
             ra, dec, z = _filled(t["ra"]), _filled(t["dec"]), _filled(t["z"])
             ok = np.isfinite(ra) & np.isfinite(dec) & np.isfinite(z) & (z > 0)
             cc = SkyCoord(ra[ok] * u.deg, dec[ok] * u.deg)
@@ -309,6 +309,33 @@ def _run_tap(svc, query, maxrec):
     job.raise_if_error()
     print("    fetching result ...", flush=True)
     return job.fetch_result().to_table()
+
+
+def _save_table(t, path):
+    """Write a table to FITS after dropping or converting columns FITS can't
+    hold (object/mixed types such as HEASARC's '__row'). Falls back to a
+    pickle so a long download is never lost."""
+    import pickle
+    from astropy.table import Table
+    t = Table(t, masked=True, copy=False)
+    for c in list(t.colnames):
+        if c.startswith("__"):
+            t.remove_column(c)
+            continue
+        if t[c].dtype.kind == "O":
+            try:
+                t[c] = np.array([float(v) if v not in (None, "") else np.nan for v in t[c]])
+            except (TypeError, ValueError):
+                t[c] = np.array([str(v) for v in t[c]])
+    try:
+        t.write(path, overwrite=True)
+    except Exception as e:
+        alt = Path(str(path) + ".pkl")
+        print(f"  FITS write failed ({e}); saving {alt.name} instead")
+        with open(alt, "wb") as f:
+            pickle.dump(t, f)
+        raise
+    print(f"  saved {path.name}: {len(t)} rows, {len(t.colnames)} columns")
 
 
 def _filled(col):
