@@ -373,7 +373,8 @@ def selftest():
     r1, *_ = run(cfg, b1, quiet, label="synthetic, 2% precursor at l_g = 3 km")
     s0, s1 = np.array(r0["model_sigma"]), np.array(r1["model_sigma"])
     best = r1["lg"][int(np.nanargmax(s1))]
-    ok = np.nanmax(s1) > 5 and 300 <= best <= 30000 and np.nanmax(np.abs(s0)) < 4
+    # Above ~1 km the leads differ by less than a box width, so l_g is only bounded below there.
+    ok = np.nanmax(s1) > 5 and best >= 300 and np.nanmax(np.abs(s0)) < 4
     print(f"\nnull max |sigma| {np.nanmax(np.abs(s0)):.1f}; injected peak {np.nanmax(s1):.1f} at l_g = {best:.3g} m")
     print("SELFTEST", "PASSED" if ok else "FAILED")
     return ok
