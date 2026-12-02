@@ -491,8 +491,12 @@ def main():
     p.add_argument("--inject", type=float, help="inject a precursor at this fraction of each burst peak")
     p.add_argument("--inject-lg", type=float, default=3000.0)
     p.add_argument("--harmonic", type=float, default=2.0, help="1 = fundamental, 2 = harmonic emission")
+    p.add_argument("--lg-min", type=float, default=30.0, help="smallest trial l_g (m)")
+    p.add_argument("--lg-max", type=float, default=3e6, help="largest trial l_g (m)")
+    p.add_argument("--n-lg", type=int, default=31)
+    p.add_argument("--tag", default="", help="suffix for output file names")
     a = p.parse_args()
-    cfg = Cfg(harmonic=a.harmonic)
+    cfg = Cfg(harmonic=a.harmonic, lg_grid=tuple(np.geomspace(a.lg_min, a.lg_max, a.n_lg)))
     if a.cmd == "selftest":
         sys.exit(0 if selftest() else 1)
     if a.cmd == "fetch":
@@ -501,7 +505,7 @@ def main():
     else:
         inj = (a.inject, a.inject_lg) if a.inject else None
         res = search(cfg, inject=inj)
-        name = "search_injected" if inj else "search"
+        name = ("search_injected" if inj else "search") + (f"_{a.tag}" if a.tag else "")
         save_and_plot(res, name)
         print(f"Wrote {OUT/(name + '.json')} and .png")
 
