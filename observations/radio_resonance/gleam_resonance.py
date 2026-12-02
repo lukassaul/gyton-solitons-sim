@@ -128,15 +128,16 @@ def download(cfg: Config, source: str = "auto") -> None:
     # counterparts disagree strongly (confusion).
     order = np.lexsort((allm["sep"], allm["gid"]))
     allm = allm[order]
-    best = {}
+    best, conflict = {}, set()
     for row in allm:
         g = int(row["gid"])
         if g not in best:
-            best[g] = row
-        elif abs(row["z"] - best[g]["z"]) > 0.05 * (1 + best[g]["z"]):
-            best[g] = None
-    gids = np.array([g for g, r in best.items() if r is not None])
-    zs = np.array([best[g]["z"] for g in gids])
+            best[g] = float(row["z"])
+        elif abs(float(row["z"]) - best[g]) > 0.05 * (1 + best[g]):
+            conflict.add(g)
+    gids = np.array([g for g in best if g not in conflict], dtype=int)
+    zs = np.array([best[g] for g in gids])
+    print(f"  {len(conflict)} sources dropped for conflicting redshifts")
     np.savez(OUT / "redshifts.npz", gid=gids, z=zs)
     print(f"Saved {len(gids)} GLEAM sources with redshifts.")
 
