@@ -283,40 +283,56 @@ def fit_cell(t, eS, eZ, tmpl_t, tmpl, L, rho):
 
 
 def window_stats(w, tmpl_from, cfg, lg_grid, inject=None):
-    """Per l_g: summed weighted amplitude and inverse variance for one window.
-    tmpl_from supplies the burst template (the window itself for real bursts;
-    a real burst for null quiet windows)."""
+    """Per l_g: the mean spin-plane-only amplitude over this window's usable
+    frequency bands (equal weights; NaN where none). tmpl_from supplies the
+    burst template (the window itself for real bursts; a real burst for the
+    null quiet windows)."""
     t, eS, eZ, freq = w["t"], w["eS"].copy(), w["eZ"], w["freq"]
     tt, tz = tmpl_from["t"], tmpl_from["eZ"]
     if inject is not None:                       # synthetic precursor into the spin-plane channel
         amp, lg_true = inject
         for j, f in enumerate(freq):
             L = float(lead_time(f, lg_true, cfg.harmonic))
-            T = np.nan_to_num(tz[:, j]) / max(np.nanmax(tz[:, j]), 1e-9)
-            eS[:, j] += amp * np.nanmax(tz[:, j]) * np.interp(t + L, tt, T, left=0, right=0)
-    num = np.zeros(len(lg_grid)); den = np.zeros(len(lg_grid))
+            pkj = np.nanmax(tz[:, j]) if np.isfinite(tz[:, j]).any() else 0
+            if not pkj > 0:
+                continue
+            T = np.clip(np.nan_to_num(tz[:, j]) / pkj, 0, None)
+            T[T < 0.05] = 0
+            eS[:, j] += amp * pkj * np.interp(t + w["dts"][:, j] + L, tt + tmpl_from["dts"][:, j],
+                                               T, left=0, right=0)
+    vals = [[] for _ in lg_grid]
     for j, f in enumerate(freq):
         tzj = tz[:, j]
         pk = np.nanmax(tzj) if np.isfinite(tzj).any() else 0
         if not pk > cfg.burst_thresh:
             continue
-        T = np.nan_to_num(tzj) / pk
+        T = np.clip(np.nan_to_num(tzj) / pk, 0, None)
+        T[T < 0.05] = 0                          # drop the noise floor of the template
         tsj = tmpl_from["eS"][:, j]
-        ib = np.nanargmax(tzj)
+        ib = int(np.nanargmax(tzj))
         rho = float(np.nanmedian(tsj[max(0, ib - 1):ib + 2]) / pk) if np.isfinite(tsj[ib]) else 1.0
-        rho = float(np.clip(rho, 0.1, 10.0))
+        rho = float(np.clip(rho, 0.1, 10.0)) if np.isfinite(rho) else 1.0
         L_all = lead_time(f, np.asarray(lg_grid), cfg.harmonic)
         for i, L in enumerate(L_all):
             if abs(L) < cfg.min_lead or L > cfg.pre - 120 or L < -cfg.post + 120:
                 continue
             res = fit_cell(t + w["dts"][:, j], eS[:, j], eZ[:, j], tt + tmpl_from["dts"][:, j], T, L, rho)
-            if res is None or not np.isfinite(res[1]) or res[1] <= 0:
+            if res is None or not np.isfinite(res[0]):
                 continue
-            a, v = res
-            a /= pk                               # amplitude relative to the burst peak
-            v /= pk ** 2
-            num[i] += a / v; den[i] += 1 / v
-    return num, den
+            vals[i].append(res[0] / pk)          # amplitude relative to the burst peak
+    return np.array([np.mean(v) if v else np.nan for v in vals])
+
+
+def combine(per_window, trim=0.1):
+    """Trimmed mean over windows (rows), per l_g (columns), ignoring NaN."""
+    out = np.full(per_window.shape[1], np.nan)
+    for i in range(per_window.shape[1]):
+        x = np.sort(per_window[:, i][np.isfinite(per_window[:, i])])
+        if len(x) < 5:
+            continue
+        k = int(trim * len(x))
+        out[i] = x[k:len(x) - k].mean()
+    return out
 
 
 def rebin(w, nb):
@@ -362,25 +378,18 @@ def search(cfg, inject=None, files=None):
         sys.exit("No quiet windows share a burst's channel set; fetch more days.")
     nullA = np.zeros((cfg.n_null, len(lg)))
     for k in range(cfg.n_null):
-        n0 = np.zeros(len(lg)); d0 = np.zeros(len(lg))
+        rows = []
         for b in matched:
             cand = pool[key(b)]
             q = cand[rng.integers(len(cand))]
-            n, d = window_stats(q, b, cfg, lg, inject=None)
-            n0 += n; d0 += d
-        nullA[k] = np.where(d0 > 0, n0 / np.maximum(d0, 1e-30), np.nan)
+            rows.append(window_stats(q, b, cfg, lg, inject=None))
+        nullA[k] = combine(np.array(rows))
         if (k + 1) % 10 == 0:
             print(f"  null {k+1}/{cfg.n_null}", flush=True)
     print("data pass ...", flush=True)
-    num = np.zeros(len(lg)); den = np.zeros(len(lg))
-    for b in matched:
-        n, d = window_stats(b, b, cfg, lg, inject)
-        num += n; den += d
-    A = np.where(den > 0, num / np.maximum(den, 1e-30), np.nan)
-    with np.errstate(all="ignore"):
-        import warnings
-        warnings.simplefilter("ignore", RuntimeWarning)
-        mu, sd = np.nanmean(nullA, axis=0), np.nanstd(nullA, axis=0, ddof=1)
+    per_burst = np.array([window_stats(b, b, cfg, lg, inject) for b in matched])
+    A = combine(per_burst)
+    mu, sd = np.nanmean(nullA, axis=0), np.nanstd(nullA, axis=0, ddof=1)
     sig = (A - mu) / sd
     nsig = (nullA - mu) / sd
     worst = np.nanmax(nsig, axis=1)
@@ -390,6 +399,11 @@ def search(cfg, inject=None, files=None):
         print(f"  {lg[i]:9.3g}   {A[i]:+.2e}          {sd[i]:.2e}   {sig[i]:+5.1f}{flag}")
     best = int(np.nanargmax(sig))
     print(f"\nlargest positive: {sig[best]:+.1f} sigma at l_g = {lg[best]:.3g} m")
+    col = per_burst[:, best]
+    order = np.argsort(-np.nan_to_num(col, nan=-np.inf))[:5]
+    print("  top bursts at that l_g (index, amplitude, peak e_Z):",
+          [(int(o), round(float(col[o]), 4), round(float(matched[o].get("peak", np.nan)), 1)) for o in order])
+    print(f"  bursts contributing: {int(np.isfinite(col).sum())}/{len(matched)}")
     print(f"null scans: median max {np.nanmedian(worst):+.1f}, worst {np.nanmax(worst):+.1f};"
           f" fraction beating the data {np.mean(worst >= sig[best]):.2f}")
     res = dict(config={k: (list(v) if isinstance(v, tuple) else v) for k, v in asdict(cfg).items()},
