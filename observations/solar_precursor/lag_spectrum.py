@@ -19,7 +19,9 @@ fingerprint; onset leakage sits at short tau in every band.
 
 Usage:
     python lag_spectrum.py selftest
-    python lag_spectrum.py fetch --start 2012-03-01 --end 2012-06-30
+    python lag_spectrum.py screen --start 2011-01-01 --end 2014-12-31   # cheap 1-min scan
+    python lag_spectrum.py fetch --from-candidates                      # full-res only where needed
+    python lag_spectrum.py fetch --start 2012-03-01 --end 2012-06-30    # or a plain date range
     python lag_spectrum.py run [--inject 1e-3 --inject-lg 3000]
 Needs: numpy cdflib requests matplotlib (and precursor_search.py alongside).
 """
@@ -116,20 +118,49 @@ def read_band(path, band):
                 fc=np.sqrt(edges[:-1] * edges[1:]))
 
 
-def fetch(start, end, keep_raw=False):
+DAYLOG = OUT / "lag_days.json"
+
+
+def load_daylog():
+    log = {}
+    if DAYLOG.exists():
+        log = json.loads(DAYLOG.read_text())
+    for f in glob.glob(str(WIN / "*_*.npz")):        # days fetched before the log existed
+        tag = Path(f).name.split("_")[1]
+        log.setdefault(tag, {"bursts": [], "from_files": True})
+    return log
+
+
+def save_daylog(log):
+    OUT.mkdir(exist_ok=True)
+    DAYLOG.write_text(json.dumps(log, indent=0, sort_keys=True))
+
+
+def fetch(start, end, keep_raw=False, days=None, force=False):
     WIN.mkdir(parents=True, exist_ok=True)
     cfg = ps.Cfg()
-    day, nb_tot, nq_tot = start, 0, 0
-    while day <= end:
+    log = load_daylog()
+    if days is None:
+        days, d = [], start
+        while d <= end:
+            days.append(d); d += dt.timedelta(days=1)
+    nb_tot = nq_tot = skipped = 0
+    for day in days:
         tag = f"{day:%Y%m%d}"
+        if tag in log and not force:
+            skipped += 1
+            continue
         try:
             p2, p1 = download("rad2", day), download("rad1", day)
             if p2 is None or p1 is None:
-                print(f"{tag}: missing file"); day += dt.timedelta(days=1); continue
+                print(f"{tag}: missing file")
+                log[tag] = {"bursts": [], "missing": True}; save_daylog(log)
+                continue
             d2, d1 = read_band(p2, "rad2"), read_band(p1, "rad1")
             starts, peaks = ps.detect_bursts(d2["eZ"], d2["t"] - d2["t"][0], cfg)
             ts = d2["t"][starts]
             nb = nq = 0
+            saved_t0 = []
             def cut(d, band, t0, kind):
                 pre, post = SPAN[band]
                 m = (d["t"] >= t0 - pre) & (d["t"] <= t0 + post)
@@ -147,6 +178,7 @@ def fetch(start, end, keep_raw=False):
                 np.savez_compressed(WIN / f"burst_{tag}_{int(t0) % 86400:05d}.npz",
                                     **{f"r2_{k}": v for k, v in w2.items()}, **{f"r1_{k}": v for k, v in w1.items()})
                 nb += 1
+                saved_t0.append(t0)
             rng = np.random.default_rng(int(tag))
             for _ in range(300):
                 t0 = rng.uniform(d2["t"][0] + 1400, d2["t"][-1] - 3700)
@@ -163,13 +195,89 @@ def fetch(start, end, keep_raw=False):
                 if nq >= 4:
                     break
             nb_tot += nb; nq_tot += nq
+            log[tag] = {"bursts": [int(x) % 86400 for x in saved_t0], "quiet": nq}
+            save_daylog(log)
             print(f"{tag}: {nb} bursts, {nq} quiet windows", flush=True)
             if not keep_raw:
                 p2.unlink(); p1.unlink()
         except Exception as e:
             print(f"{tag}: failed ({e})")
-        day += dt.timedelta(days=1)
-    print(f"Total: {nb_tot} bursts, {nq_tot} quiet windows in {WIN}")
+    print(f"Total: {nb_tot} bursts, {nq_tot} quiet windows in {WIN}; {skipped} days already done (skipped)")
+
+
+
+# ----------------------------------------------------------------------------
+# Screening: candidate isolated bursts from 1-minute summaries (cheap)
+# ----------------------------------------------------------------------------
+
+HAPI = "https://cdaweb.gsfc.nasa.gov/hapi"
+CAND = OUT / "candidates.csv"
+
+
+def screen(start, end, thresh=3.0, frac=0.3, iso_before=17, iso_after=10):
+    """Scan WI_H1_WAV (1-min E_VOLTAGE_RAD2) month by month for isolated
+    bursts; write date,time candidates to out/candidates.csv. ~1/30 of the
+    volume of the full-resolution L2 files."""
+    import requests
+    OUT.mkdir(exist_ok=True)
+    rows_out = []
+    m0 = dt.date(start.year, start.month, 1)
+    while m0 <= end:
+        m1 = (m0.replace(day=28) + dt.timedelta(days=4)).replace(day=1)
+        a, b = max(m0, start), min(m1 - dt.timedelta(days=1), end)
+        params = dict(dataset="WI_H1_WAV@0", parameters="E_VOLTAGE_RAD2", format="csv",
+                      start=f"{a}T00:00:00Z", stop=f"{b + dt.timedelta(days=1)}T00:00:00Z")
+        try:
+            r = requests.get(f"{HAPI}/data", params=params, timeout=(15, 900))
+            r.raise_for_status()
+        except Exception as e:
+            print(f"{a:%Y-%m}: failed ({e})"); m0 = m1; continue
+        times, vals = [], []
+        for line in r.text.splitlines():
+            parts = line.split(",")
+            if len(parts) < 10 or not parts[0][:1].isdigit():
+                continue
+            times.append(np.datetime64(parts[0].rstrip("Z"), "s"))
+            v = np.array(parts[1:], float)
+            v[(v <= 0) | (v > 1e30)] = np.nan
+            vals.append(v)
+        if not vals:
+            print(f"{a:%Y-%m}: no data"); m0 = m1; continue
+        T = np.array(times); V = np.vstack(vals)
+        n_month = 0
+        for day in np.unique(T.astype("datetime64[D]")):
+            m = T.astype("datetime64[D]") == day
+            Vd, Td = V[m], T[m]
+            bg = np.nanpercentile(Vd, 40, axis=0)
+            e = (Vd / bg) ** 2 - 1                      # voltage -> power excess
+            on = np.nanmean(e > thresh, axis=1) >= frac
+            starts = np.where(on & ~np.r_[False, on[:-1]])[0]
+            for s_ in starts:
+                t0 = Td[s_]
+                others = Td[starts]
+                dtm = (others - t0).astype("timedelta64[m]").astype(int)
+                if np.any((dtm != 0) & (dtm > -iso_before) & (dtm < iso_after)):
+                    continue
+                rows_out.append((str(day), str(t0)[11:19]))
+                n_month += 1
+        print(f"{a:%Y-%m}: {n_month} candidate isolated bursts", flush=True)
+        m0 = m1
+    with open(CAND, "w") as f:
+        f.write("date,time\n")
+        for d_, t_ in rows_out:
+            f.write(f"{d_},{t_}\n")
+    days = sorted({d_ for d_, _ in rows_out})
+    print(f"Wrote {CAND}: {len(rows_out)} candidates on {len(days)} days")
+
+
+def candidate_days():
+    if not CAND.exists():
+        sys.exit("No out/candidates.csv; run 'screen' first.")
+    days = set()
+    for line in CAND.read_text().splitlines()[1:]:
+        if line.strip():
+            days.add(dt.date.fromisoformat(line.split(",")[0]))
+    return sorted(days)
 
 
 # ----------------------------------------------------------------------------
@@ -382,7 +490,9 @@ def selftest():
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("cmd", choices=["selftest", "fetch", "run"])
+    p.add_argument("cmd", choices=["selftest", "screen", "fetch", "run"])
+    p.add_argument("--from-candidates", action="store_true", help="fetch only days in out/candidates.csv")
+    p.add_argument("--force", action="store_true", help="re-fetch days already processed")
     p.add_argument("--start"); p.add_argument("--end"); p.add_argument("--keep-raw", action="store_true")
     p.add_argument("--inject", type=float); p.add_argument("--inject-lg", type=float, default=3000.0)
     p.add_argument("--gap", type=float, default=150.0)
@@ -391,9 +501,13 @@ def main():
     a = p.parse_args()
     if a.cmd == "selftest":
         sys.exit(0 if selftest() else 1)
+    if a.cmd == "screen":
+        screen(dt.date.fromisoformat(a.start), dt.date.fromisoformat(a.end or a.start)); return
     if a.cmd == "fetch":
+        if a.from_candidates:
+            fetch(None, None, a.keep_raw, days=candidate_days(), force=a.force); return
         s = dt.date.fromisoformat(a.start); e = dt.date.fromisoformat(a.end or a.start)
-        fetch(s, e, a.keep_raw); return
+        fetch(s, e, a.keep_raw, force=a.force); return
     cfg = LCfg(gap=a.gap, harmonic=a.harmonic)
     bursts, quiet = load("burst"), load("quiet")
     if not bursts or not quiet:
