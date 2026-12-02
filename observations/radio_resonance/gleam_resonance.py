@@ -307,8 +307,14 @@ def _run_tap(svc, query, maxrec):
             raise TimeoutError("TAP job exceeded 60 min")
         time.sleep(30)
     job.raise_if_error()
-    print("    fetching result ...", flush=True)
-    return job.fetch_result().to_table()
+    for attempt in range(1, 6):
+        try:
+            print(f"    fetching result (attempt {attempt}) ...", flush=True)
+            return job.fetch_result().to_table()
+        except Exception as e:
+            print(f"    fetch failed: {e}")
+            time.sleep(10 * attempt)
+    raise IOError("could not fetch TAP result after 5 attempts")
 
 
 def _save_table(t, path):
@@ -366,10 +372,10 @@ def flux_columns(colnames):
     """
     out = {}
     for c in colnames:
-        m = re.fullmatch(r"(?:Fint|int_flux_)(\d{3})", c)
+        m = re.fullmatch(r"(?:Fint|int_flux_)(\d{2,3})(_mhz)?", c, flags=re.I)
         if m:
             f = float(m.group(1))
-            for e in (f"e_{c}", f"err_{c}", f"e_Fint{m.group(1)}", f"err_int_flux_{m.group(1)}"):
+            for e in (f"e_{c}", f"err_{c}", f"{c}_error", f"{c}_err"):
                 if e in colnames:
                     out[f] = (c, e)
                     break
