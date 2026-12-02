@@ -249,10 +249,14 @@ def _local_xmatch(pos, cfg):
                 print(f"  HEASARC {tab}: downloading ra, dec, redshift ...")
                 cols = [c.name for c in svc.tables[tab].columns]
                 zc = next((c for c in ("redshift", "z", "zhelio") if c in cols), None)
-                if zc is None:
+                if zc is not None:
+                    zexpr, cond = zc, f"{zc} > 0"
+                elif "radial_velocity" in cols:            # 6dFGS: cz in km/s
+                    zexpr, cond = "radial_velocity / 299792.458", "radial_velocity > 0"
+                else:
                     print(f"    no redshift column in {cols[:15]}")
                     continue
-                t = _run_tap(svc, f"SELECT ra, dec, {zc} AS z FROM {tab} WHERE {zc} > 0",
+                t = _run_tap(svc, f"SELECT ra, dec, {zexpr} AS z FROM {tab} WHERE {cond}",
                              maxrec=3_000_000)
                 _save_table(t, cache)
             ra, dec, z = _filled(t["ra"]), _filled(t["dec"]), _filled(t["z"])
