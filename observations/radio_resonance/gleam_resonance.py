@@ -84,7 +84,14 @@ def download(cfg: Config) -> None:
     pos = Table({"gid": np.arange(len(gleam)),
                  "ra": _filled(gleam[ra]), "dec": _filled(gleam[dec])})
     matches = []
-    for name, (vtab, zcol) in REDSHIFT_CATALOGS.items():
+    import socket
+    try:
+        socket.create_connection(("cdsxmatch.u-strasbg.fr", 443), timeout=10).close()
+        xmatch_ok = True
+    except OSError:
+        print("CDS XMatch host unreachable; skipping it.")
+        xmatch_ok = False
+    for name, (vtab, zcol) in (REDSHIFT_CATALOGS.items() if xmatch_ok else []):
         print(f"Cross-matching with {name} ({vtab}) within {cfg.match_radius_arcsec}\" ...")
         parts = []
         try:
@@ -109,6 +116,9 @@ def download(cfg: Config) -> None:
                      "sep": m["angDist"][keep], "zsrc": [name] * keep.sum()})
         print(f"  {keep.sum()} matches with redshift")
         matches.append(sub)
+    if not matches:
+        print("CDS XMatch unavailable; falling back to a local cross-match with HEASARC catalogues.")
+        matches = _local_xmatch(pos, cfg)
     if not matches:
         sys.exit("No redshift matches; check network / catalogue names.")
     allm = vstack(matches)
@@ -190,6 +200,51 @@ def _fetch_gleam():
         except Exception as e:
             print(f"    failed: {e}")
     sys.exit("All download routes failed. Run the network checks in the README.")
+
+
+HEASARC_TAP = "https://heasarc.gsfc.nasa.gov/xamin/vo/tap"
+HEASARC_REDSHIFT_TABLES = ["milliquas", "sixdfgs", "zcat"]   # tried in turn; missing ones are skipped
+
+
+def _local_xmatch(pos, cfg):
+    """Download (ra, dec, z) from HEASARC redshift tables and match locally."""
+    import pyvo
+    from astropy.coordinates import SkyCoord
+    from astropy.table import Table
+    import astropy.units as u
+    svc = pyvo.dal.TAPService(HEASARC_TAP)
+    gc = SkyCoord(pos["ra"] * u.deg, pos["dec"] * u.deg)
+    out = []
+    for tab in HEASARC_REDSHIFT_TABLES:
+        cache = OUT / f"heasarc_{tab}.fits"
+        try:
+            if cache.exists():
+                t = Table.read(cache)
+            else:
+                print(f"  HEASARC {tab}: downloading ra, dec, redshift ...")
+                cols = [c.name for c in svc.tables[tab].columns]
+                zc = next((c for c in ("redshift", "z", "zhelio") if c in cols), None)
+                if zc is None:
+                    print(f"    no redshift column in {cols[:15]}")
+                    continue
+                job = svc.submit_job(f"SELECT ra, dec, {zc} AS z FROM {tab} WHERE {zc} > 0",
+                                     maxrec=3_000_000)
+                job.run()
+                job.wait(phases=["COMPLETED", "ERROR", "ABORTED"], timeout=1800)
+                job.raise_if_error()
+                t = job.fetch_result().to_table()
+                t.write(cache, overwrite=True)
+            ra, dec, z = _filled(t["ra"]), _filled(t["dec"]), _filled(t["z"])
+            ok = np.isfinite(ra) & np.isfinite(dec) & np.isfinite(z) & (z > 0)
+            cc = SkyCoord(ra[ok] * u.deg, dec[ok] * u.deg)
+            idx, sep, _ = gc.match_to_catalog_sky(cc)
+            m = sep.arcsec < cfg.match_radius_arcsec
+            print(f"  HEASARC {tab}: {ok.sum()} objects with z, {m.sum()} GLEAM matches")
+            out.append(Table({"gid": np.asarray(pos["gid"])[m], "z": z[ok][idx[m]],
+                              "sep": sep.arcsec[m], "zsrc": [tab] * int(m.sum())}))
+        except Exception as e:
+            print(f"    {tab} failed: {e}")
+    return out
 
 
 def _filled(col):
