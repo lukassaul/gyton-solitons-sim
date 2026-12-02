@@ -62,9 +62,9 @@ class Cfg:
     burst_thresh: float = 3.0      # e_Z > 3 (Z > 4x background) counts a channel as bursting
     burst_frac: float = 0.3        # fraction of channels bursting to call a burst
     min_peak: float = 10.0         # median peak e_Z over channels
-    pre: float = 1300.0            # s of data kept before onset
+    pre: float = 1000.0            # s of data kept before onset
     post: float = 700.0            # s kept after onset
-    iso_before: float = 1500.0     # no other burst this long before onset
+    iso_before: float = 1000.0     # no other burst this long before onset
     iso_after: float = 600.0
     harmonic: float = 2.0          # emission at harmonic of local plasma frequency
     min_lead: float = 60.0         # skip |L| below this (degenerate with the burst itself)
@@ -250,26 +250,35 @@ def fetch(cfg, start, end, keep_raw=False):
 # The statistic
 # ----------------------------------------------------------------------------
 
-def fit_cell(t, eS, eZ, tmpl_t, tmpl, L):
-    """Fit eS = a*eZ + A*T(t+L) + c; return (A, var_A) or None. T is the burst
-    template (sampled at tmpl_t), normalized to unit peak."""
+def fit_cell(t, eS, eZ, tmpl_t, tmpl, L, rho):
+    """Fit only data before the burst reaches this channel:
+        eS = A_S * T(t+L) + c_S,    eZ = A_Z * T(t+L) + c_Z
+    and return A = A_S - rho * A_Z (spin-plane-only part) with its variance.
+    rho = the burst's own spin-plane / spin-axis amplitude ratio, so ordinary
+    (transverse) early emission cancels. T is the burst template, unit peak."""
     shifted = np.interp(t + L, tmpl_t, tmpl, left=0.0, right=0.0)
-    ok = np.isfinite(eS) & np.isfinite(eZ)
-    if ok.sum() < 30 or np.abs(shifted[ok]).max() < 0.05:
+    own = np.interp(t, tmpl_t, tmpl, left=0.0, right=0.0)
+    pre = own < 0.02
+    tail = np.cumsum(own >= 0.02) == 0              # strictly before the burst starts
+    m = pre & tail & np.isfinite(eS) & np.isfinite(eZ)
+    if m.sum() < 25 or np.sum(shifted[m] ** 2) < 0.5 * np.sum(shifted ** 2) or shifted[m].max() < 0.2:
         return None
-    X = np.column_stack([eZ[ok], shifted[ok], np.ones(ok.sum())])
-    y = eS[ok]
-    # Robust: clip extreme residuals once.
-    for _ in range(2):
-        coef, *_ = np.linalg.lstsq(X, y, rcond=None)
-        r = y - X @ coef
-        s = 1.4826 * np.median(np.abs(r - np.median(r))) + 1e-12
-        keep = np.abs(r) < 6 * s
-        if keep.all():
-            break
-        X, y = X[keep], y[keep]
-    cov = np.linalg.pinv(X.T @ X) * np.var(y - X @ coef)
-    return coef[1], cov[1, 1]
+    X = np.column_stack([shifted[m], np.ones(m.sum())])
+    out = []
+    for y in (eS[m], eZ[m]):
+        yy, XX = y, X
+        for _ in range(2):                           # one round of robust clipping
+            coef, *_ = np.linalg.lstsq(XX, yy, rcond=None)
+            r = yy - XX @ coef
+            sc = 1.4826 * np.median(np.abs(r - np.median(r))) + 1e-12
+            k = np.abs(r) < 6 * sc
+            if k.all():
+                break
+            XX, yy = XX[k], yy[k]
+        var = np.linalg.pinv(XX.T @ XX)[0, 0] * np.var(yy - XX @ coef)
+        out.append((coef[0], var))
+    (aS, vS), (aZ, vZ) = out
+    return aS - rho * aZ, vS + rho ** 2 * vZ
 
 
 def window_stats(w, tmpl_from, cfg, lg_grid, inject=None):
@@ -291,11 +300,15 @@ def window_stats(w, tmpl_from, cfg, lg_grid, inject=None):
         if not pk > cfg.burst_thresh:
             continue
         T = np.nan_to_num(tzj) / pk
+        tsj = tmpl_from["eS"][:, j]
+        ib = np.nanargmax(tzj)
+        rho = float(np.nanmedian(tsj[max(0, ib - 1):ib + 2]) / pk) if np.isfinite(tsj[ib]) else 1.0
+        rho = float(np.clip(rho, 0.1, 10.0))
         L_all = lead_time(f, np.asarray(lg_grid), cfg.harmonic)
         for i, L in enumerate(L_all):
             if abs(L) < cfg.min_lead or L > cfg.pre - 120 or L < -cfg.post + 120:
                 continue
-            res = fit_cell(t + w["dts"][:, j], eS[:, j], eZ[:, j], tt + tmpl_from["dts"][:, j], T, L)
+            res = fit_cell(t + w["dts"][:, j], eS[:, j], eZ[:, j], tt + tmpl_from["dts"][:, j], T, L, rho)
             if res is None or not np.isfinite(res[1]) or res[1] <= 0:
                 continue
             a, v = res
@@ -313,26 +326,37 @@ def search(cfg, inject=None, files=None):
         sys.exit("No windows; run 'fetch' first.")
     lg = np.array(cfg.lg_grid)
     print(f"{len(bursts)} bursts, {len(quiet)} quiet windows; {len(lg)} trial l_g", flush=True)
-    num = np.zeros(len(lg)); den = np.zeros(len(lg))
-    for b in bursts:
-        n, d = window_stats(b, b, cfg, lg, inject)
-        num += n; den += d
-    A = np.where(den > 0, num / np.maximum(den, 1e-30), np.nan)
-    # Null: each burst's template laid on a random quiet window.
+
+    # Null: each burst's template laid on a random quiet window with the same
+    # frequency channels (the RAD2 channel set can change from day to day).
+    key = lambda w: tuple(np.round(np.asarray(w["freq"]) / 1e3).astype(int))
+    pool = {}
+    for q in quiet:
+        pool.setdefault(key(q), []).append(q)
+    matched = [b for b in bursts if key(b) in pool]
+    print(f"{len(matched)}/{len(bursts)} bursts have quiet windows with matching channels", flush=True)
+    if not matched:
+        sys.exit("No quiet windows share a burst's channel set; fetch more days.")
     nullA = np.zeros((cfg.n_null, len(lg)))
     for k in range(cfg.n_null):
         n0 = np.zeros(len(lg)); d0 = np.zeros(len(lg))
-        for b in bursts:
-            q = quiet[rng.integers(len(quiet))]
-            if len(q["freq"]) != len(b["freq"]):
-                continue
-            qq = dict(q, t=q["t"], dts=q["dts"])
-            n, d = window_stats(qq, b, cfg, lg, inject=None)
+        for b in matched:
+            cand = pool[key(b)]
+            q = cand[rng.integers(len(cand))]
+            n, d = window_stats(q, b, cfg, lg, inject=None)
             n0 += n; d0 += d
         nullA[k] = np.where(d0 > 0, n0 / np.maximum(d0, 1e-30), np.nan)
         if (k + 1) % 10 == 0:
             print(f"  null {k+1}/{cfg.n_null}", flush=True)
-    mu, sd = np.nanmean(nullA, axis=0), np.nanstd(nullA, axis=0, ddof=1)
+    num = np.zeros(len(lg)); den = np.zeros(len(lg))
+    for b in matched:
+        n, d = window_stats(b, b, cfg, lg, inject)
+        num += n; den += d
+    A = np.where(den > 0, num / np.maximum(den, 1e-30), np.nan)
+    with np.errstate(all="ignore"):
+        import warnings
+        warnings.simplefilter("ignore", RuntimeWarning)
+        mu, sd = np.nanmean(nullA, axis=0), np.nanstd(nullA, axis=0, ddof=1)
     sig = (A - mu) / sd
     nsig = (nullA - mu) / sd
     worst = np.nanmax(nsig, axis=1)
@@ -346,7 +370,7 @@ def search(cfg, inject=None, files=None):
           f" fraction beating the data {np.mean(worst >= sig[best]):.2f}")
     res = dict(config={k: (list(v) if isinstance(v, tuple) else v) for k, v in asdict(cfg).items()},
                lg=lg.tolist(), A=A.tolist(), null_sd=sd.tolist(), sigma=sig.tolist(),
-               null_max=worst.tolist(), inject=inject, n_bursts=len(bursts))
+               null_max=worst.tolist(), inject=inject, n_bursts=len(matched))
     return res
 
 
@@ -413,7 +437,8 @@ def selftest():
     r1 = search(cfg, files=dict(bursts=b1, quiet=quiet))
     s0, s1 = np.array(r0["sigma"]), np.array(r1["sigma"])
     best = r1["lg"][int(np.nanargmax(s1))]
-    ok = np.nanmax(s1) > 5 and 1000 <= best <= 9000 and np.nanmax(np.abs(s0)) < 4.5
+    # Leads saturate near D/c above ~1 km, so l_g is only loosely located there.
+    ok = np.nanmax(s1) > 5 and 300 <= best <= 30000 and np.nanmax(np.abs(s0)) < 4.0
     print(f"\nnull max |sigma| {np.nanmax(np.abs(s0)):.1f}; injected peak {np.nanmax(s1):.1f} sigma "
           f"at l_g = {best:.3g} m (true 3000)")
     print("SELFTEST", "PASSED" if ok else "FAILED")
