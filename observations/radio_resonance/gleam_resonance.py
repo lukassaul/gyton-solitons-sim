@@ -1,0 +1,380 @@
+#!/usr/bin/env python3
+"""Search GLEAM source spectra for a vacuum resonance near 78 MHz.
+
+Hypothesis (gyron model, Project doc claude/roll-transfer-suppression.md):
+a resonance between waves and the vacuum's rolling gyrons absorbs light at a
+fixed vacuum-frame frequency nu_0. Unlike 21-cm absorption, it acts on compact
+sources, and its depth grows with path length. Harmonics may appear at m*nu_0.
+
+Test: for each GLEAM source with a redshift, fit the spectrum on reference
+bands away from the feature, measure the fractional residual in the feature
+bands, and stack residuals in redshift bins. A vacuum resonance predicts a
+residual that becomes more negative with distance. Band calibration errors
+are common to all sources, so they shift every bin equally and cancel in the
+slope versus distance.
+
+Usage (needs internet; pip install numpy scipy matplotlib astropy astroquery):
+    python gleam_resonance.py download          # GLEAM EGC + redshift cross-match
+    python gleam_resonance.py analyse           # fits, stacks, null tests, plots
+    python gleam_resonance.py selftest          # synthetic injection/recovery
+
+Outputs go to ./out/.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+from dataclasses import dataclass, field, asdict
+from pathlib import Path
+
+import numpy as np
+
+OUT = Path(__file__).resolve().parent / "out"
+
+# GLEAM EGC sub-band centres (MHz), 7.68 MHz wide each.
+GLEAM_FREQS = np.array([76, 84, 92, 99, 107, 115, 122, 130, 143, 151,
+                        158, 166, 174, 181, 189, 197, 204, 212, 220, 227], float)
+
+
+@dataclass
+class Config:
+    # Feature reported by EDGES: centre ~78.5 MHz, width ~20 MHz (69-89 MHz).
+    feature_bands: tuple = (76.0, 84.0)
+    edge_bands: tuple = (92.0,)                      # partially inside; reported separately
+    harmonic_bands: tuple = (151.0, 158.0)           # 2 nu_0 ~ 157 MHz
+    exclude_from_fit: tuple = (143.0, 151.0, 158.0, 166.0)   # keep the harmonic window out of the fit
+    fit_min_mhz: float = 99.0
+    curved: bool = False         # q*x^2 term; extrapolating curvature below the fit range is fragile
+    min_fit_bands: int = 8
+    max_frac_err: float = 0.3    # drop band points with sigma_S/S above this
+    z_bins: tuple = (0.0, 0.05, 0.1, 0.2, 0.4, 0.7, 1.0, 1.5, 2.0, 3.0, 6.0)
+    n_boot: int = 500
+    seed: int = 1
+    match_radius_arcsec: float = 15.0
+
+
+# ----------------------------------------------------------------------------
+# Download (needs astropy + astroquery)
+# ----------------------------------------------------------------------------
+
+REDSHIFT_CATALOGS = {
+    # name: (VizieR table, redshift column)
+    "milliquas": ("VII/294/catalog", "z"),
+    "6dfgs": ("VII/259/6dfgs", "cz"),     # cz in km/s; converted below
+}
+
+
+def download(cfg: Config) -> None:
+    from astropy.table import Table, vstack
+    import astropy.units as u
+    from astroquery.vizier import Vizier
+    from astroquery.xmatch import XMatch
+
+    OUT.mkdir(exist_ok=True)
+    gleam_path = OUT / "gleam_egc.fits"
+    if not gleam_path.exists():
+        print("Downloading GLEAM EGC (VIII/100/gleamegc), ~307k rows ...")
+        v = Vizier(row_limit=-1, columns=["**"])
+        t = v.get_catalogs("VIII/100/gleamegc")[0]
+        t.write(gleam_path, overwrite=True)
+    gleam = Table.read(gleam_path)
+    ra, dec = _radec_cols(gleam)
+    print(f"GLEAM rows: {len(gleam)}  (RA/Dec columns: {ra}, {dec})")
+
+    pos = Table({"gid": np.arange(len(gleam)), "ra": gleam[ra], "dec": gleam[dec]})
+    matches = []
+    for name, (vtab, zcol) in REDSHIFT_CATALOGS.items():
+        print(f"Cross-matching with {name} ({vtab}) within {cfg.match_radius_arcsec}\" ...")
+        try:
+            m = XMatch.query(cat1=pos, cat2=f"vizier:{vtab}",
+                             max_distance=cfg.match_radius_arcsec * u.arcsec,
+                             colRA1="ra", colDec1="dec")
+        except Exception as e:  # keep going with whatever catalogues work
+            print(f"  failed: {e}")
+            continue
+        zc = _find_col(m, [zcol, "z", "Z", "zhelio", "cz"])
+        if zc is None:
+            print(f"  no redshift column found in {m.colnames}")
+            continue
+        z = np.asarray(m[zc], float)
+        if zc.lower() == "cz":
+            z = z / 299792.458
+        keep = np.isfinite(z) & (z > 0)
+        sub = Table({"gid": m["gid"][keep], "z": z[keep],
+                     "sep": m["angDist"][keep], "zsrc": [name] * keep.sum()})
+        print(f"  {keep.sum()} matches with redshift")
+        matches.append(sub)
+    if not matches:
+        sys.exit("No redshift matches; check network / catalogue names.")
+    allm = vstack(matches)
+    # One redshift per GLEAM source: nearest counterpart; drop sources whose
+    # counterparts disagree strongly (confusion).
+    order = np.lexsort((allm["sep"], allm["gid"]))
+    allm = allm[order]
+    best = {}
+    for row in allm:
+        g = int(row["gid"])
+        if g not in best:
+            best[g] = row
+        elif abs(row["z"] - best[g]["z"]) > 0.05 * (1 + best[g]["z"]):
+            best[g] = None
+    gids = np.array([g for g, r in best.items() if r is not None])
+    zs = np.array([best[g]["z"] for g in gids])
+    np.savez(OUT / "redshifts.npz", gid=gids, z=zs)
+    print(f"Saved {len(gids)} GLEAM sources with redshifts.")
+
+
+def _radec_cols(t):
+    for a, b in [("RAJ2000", "DEJ2000"), ("RA_ICRS", "DE_ICRS"), ("ra", "dec"), ("RA", "Dec")]:
+        if a in t.colnames and b in t.colnames:
+            return a, b
+    raise KeyError(f"RA/Dec columns not found in {t.colnames[:20]}")
+
+
+def _find_col(t, names):
+    for n in names:
+        if n in t.colnames:
+            return n
+    return None
+
+
+def flux_columns(colnames):
+    """Map frequency -> (flux col, error col) for integrated sub-band fluxes.
+
+    Handles VizieR names (Fint076, e_Fint076) and original names
+    (int_flux_076, err_int_flux_076).
+    """
+    out = {}
+    for c in colnames:
+        m = re.fullmatch(r"(?:Fint|int_flux_)(\d{3})", c)
+        if m:
+            f = float(m.group(1))
+            for e in (f"e_{c}", f"err_{c}", f"e_Fint{m.group(1)}", f"err_int_flux_{m.group(1)}"):
+                if e in colnames:
+                    out[f] = (c, e)
+                    break
+    return dict(sorted(out.items()))
+
+
+def load_spectra():
+    from astropy.table import Table
+    gleam = Table.read(OUT / "gleam_egc.fits")
+    fc = flux_columns(gleam.colnames)
+    if len(fc) < 15:
+        sys.exit(f"Found only {len(fc)} sub-band flux columns: {list(fc)}")
+    freqs = np.array(list(fc))
+    S = np.column_stack([np.asarray(gleam[c], float) for c, _ in fc.values()])
+    E = np.column_stack([np.asarray(gleam[e], float) for _, e in fc.values()])
+    r = np.load(OUT / "redshifts.npz")
+    return freqs, S[r["gid"]], E[r["gid"]], r["z"]
+
+
+# ----------------------------------------------------------------------------
+# Analysis (numpy only)
+# ----------------------------------------------------------------------------
+
+def fit_residuals(freqs, S, E, cfg: Config, test_bands):
+    """Per-source log-residuals ln(S_obs/S_fit) at test_bands.
+
+    The fit uses bands >= fit_min_mhz, excluding exclude_from_fit and the test
+    bands themselves. Returns (resid [N, len(test_bands)], sigma, ok mask).
+    """
+    test_bands = tuple(test_bands)
+    x = np.log(freqs / 150.0)
+    good = np.isfinite(S) & np.isfinite(E) & (S > 0) & (E > 0) & (E / np.where(S > 0, S, 1) < cfg.max_frac_err)
+    in_fit = (freqs >= cfg.fit_min_mhz) & ~np.isin(freqs, cfg.exclude_from_fit) & ~np.isin(freqs, test_bands)
+    ti = [int(np.argmin(abs(freqs - b))) for b in test_bands]
+
+    N = S.shape[0]
+    resid = np.full((N, len(ti)), np.nan)
+    sig = np.full((N, len(ti)), np.nan)
+    ok = np.zeros(N, bool)
+    ncoef = 3 if cfg.curved else 2
+    for i in range(N):
+        m = good[i] & in_fit
+        if m.sum() < max(cfg.min_fit_bands, ncoef + 2):
+            continue
+        y = np.log(S[i, m])
+        w = (S[i, m] / E[i, m]) ** 2          # 1/sigma_lnS^2
+        A = np.vander(x[m], ncoef, increasing=True)
+        Aw = A * w[:, None]
+        cov = np.linalg.inv(A.T @ Aw)
+        coef = cov @ (Aw.T @ y)
+        for k, j in enumerate(ti):
+            if not good[i, j]:
+                continue
+            a = np.vander(np.array([x[j]]), ncoef, increasing=True)[0]
+            pred = a @ coef
+            resid[i, k] = np.log(S[i, j]) - pred
+            sig[i, k] = np.sqrt((E[i, j] / S[i, j]) ** 2 + a @ cov @ a)
+        ok[i] = np.isfinite(resid[i]).any()
+    return resid, sig, ok
+
+
+def stack(z, r, s, bins, n_boot=500, seed=1, clip=5.0):
+    """Weighted-mean residual per redshift bin with bootstrap errors.
+
+    Each source's residual is averaged over the test bands first. Sources more
+    than `clip` robust sigmas from the bin median are dropped (peaked-spectrum
+    and confused sources).
+    """
+    rng = np.random.default_rng(seed)
+    rr = np.nanmean(r, axis=1)
+    ss = np.sqrt(np.nansum(s ** 2, axis=1)) / np.sum(np.isfinite(r), axis=1).clip(1)
+    fin = np.isfinite(rr) & np.isfinite(ss) & (ss > 0)
+    rows = []
+    for lo, hi in zip(bins[:-1], bins[1:]):
+        m = fin & (z >= lo) & (z < hi)
+        if m.sum() < 20:
+            continue
+        x, w = rr[m], 1 / ss[m] ** 2
+        med = np.median(x)
+        mad = 1.4826 * np.median(abs(x - med))
+        k = abs(x - med) < clip * max(mad, 1e-6)
+        x, w, zz = x[k], w[k], z[m][k]
+        mean = np.sum(w * x) / np.sum(w)
+        boots = []
+        for _ in range(n_boot):
+            idx = rng.integers(0, len(x), len(x))
+            boots.append(np.sum(w[idx] * x[idx]) / np.sum(w[idx]))
+        rows.append(dict(z_lo=lo, z_hi=hi, z_med=float(np.median(zz)), n=int(len(x)),
+                         mean=float(mean), err=float(np.std(boots)),
+                         median=float(np.median(x))))
+    return rows
+
+
+def trend(rows, xkey="z_med"):
+    """Weighted linear fit mean = a + b*x over bins; returns a, b, sigma_b."""
+    if len(rows) < 3:
+        return dict(a=np.nan, b=np.nan, sb=np.nan)
+    x = np.array([r[xkey] for r in rows])
+    y = np.array([r["mean"] for r in rows])
+    e = np.array([r["err"] for r in rows])
+    A = np.vstack([np.ones_like(x), x]).T
+    W = 1 / e ** 2
+    cov = np.linalg.inv(A.T @ (A * W[:, None]))
+    a, b = cov @ (A.T @ (W * y))
+    chi2 = float(np.sum(W * (y - a - b * x) ** 2))
+    return dict(a=float(a), b=float(b), sb=float(np.sqrt(cov[1, 1])),
+                chi2=chi2, dof=len(x) - 2)
+
+
+def run_test(freqs, S, E, z, cfg, bands, label):
+    r, s, ok = fit_residuals(freqs, S, E, cfg, bands)
+    rows = stack(z[ok], r[ok], s[ok], np.array(cfg.z_bins), cfg.n_boot, cfg.seed)
+    t = trend(rows)
+    print(f"{label:>22s} bands {bands}: slope d(resid)/dz = {t['b']:+.4f} +/- {t['sb']:.4f}"
+          f"  (offset {t['a']:+.4f}; {sum(r['n'] for r in rows)} sources)")
+    return dict(label=label, bands=list(bands), rows=rows, trend=t)
+
+
+def analyse(cfg: Config, freqs=None, S=None, E=None, z=None, plot=True):
+    if freqs is None:
+        freqs, S, E, z = load_spectra()
+    OUT.mkdir(exist_ok=True)
+    results = {"config": asdict(cfg), "tests": []}
+    results["tests"].append(run_test(freqs, S, E, z, cfg, cfg.feature_bands, "feature (76-84)"))
+    results["tests"].append(run_test(freqs, S, E, z, cfg, cfg.edge_bands, "edge (92)"))
+    results["tests"].append(run_test(freqs, S, E, z, cfg, cfg.harmonic_bands, "harmonic (151-158)"))
+
+    # Null tests: same procedure on bands where the hypothesis predicts nothing.
+    null_cfg = Config(**{**asdict(cfg), "exclude_from_fit": ()})
+    for bands in [(107.0, 115.0), (189.0, 197.0), (220.0, 227.0)]:
+        results["tests"].append(run_test(freqs, S, E, z, null_cfg, bands, "null"))
+    # Shuffled redshifts: destroys any genuine distance dependence.
+    rng = np.random.default_rng(cfg.seed + 7)
+    results["tests"].append(run_test(freqs, S, E, rng.permutation(z), cfg,
+                                     cfg.feature_bands, "feature, z shuffled"))
+
+    with open(OUT / "summary.json", "w") as f:
+        json.dump(results, f, indent=1, default=float)
+    if plot:
+        _plot(results)
+    print(f"Wrote {OUT/'summary.json'}")
+    return results
+
+
+def _plot(results):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    fig, ax = plt.subplots(figsize=(7, 4.5))
+    for t in results["tests"]:
+        if not t["rows"] or "shuffled" in t["label"]:
+            continue
+        x = [r["z_med"] for r in t["rows"]]
+        y = [100 * r["mean"] for r in t["rows"]]
+        e = [100 * r["err"] for r in t["rows"]]
+        style = dict(alpha=0.35, lw=1) if t["label"] == "null" else dict(lw=1.8)
+        ax.errorbar(x, y, e, marker="o", ms=3, capsize=2,
+                    label=f"{t['label']} {t['bands']}", **style)
+    ax.axhline(0, color="k", lw=0.6)
+    ax.set_xscale("symlog", linthresh=0.1)
+    ax.set_xlabel("redshift")
+    ax.set_ylabel("stacked residual, ln(S_obs/S_fit) [%]")
+    ax.set_title("GLEAM: residuals vs distance (vacuum resonance predicts a falling feature curve)")
+    ax.legend(fontsize=7)
+    fig.tight_layout()
+    fig.savefig(OUT / "resonance_stack.png", dpi=150)
+
+
+# ----------------------------------------------------------------------------
+# Synthetic injection / recovery
+# ----------------------------------------------------------------------------
+
+def synthetic(n=60000, depth_per_z=0.0, nu0=78.5, width=20.0, calib=0.03,
+              noise=0.05, seed=3, curvature=0.05):
+    """Power-law sources with scatter in index and curvature, per-band
+    calibration offsets common to all sources, Gaussian noise, and an
+    injected absorption exp(-depth_per_z * z * profile(nu))."""
+    rng = np.random.default_rng(seed)
+    f = GLEAM_FREQS
+    x = np.log(f / 150)
+    z = rng.lognormal(np.log(0.4), 0.9, n).clip(0.005, 5)
+    S0 = 10 ** rng.uniform(-0.7, 1.0, n)
+    alpha = rng.normal(-0.8, 0.2, n)
+    q = rng.normal(0, curvature, n)
+    lnS = np.log(S0)[:, None] + alpha[:, None] * x + q[:, None] * x ** 2
+    band_cal = rng.normal(0, calib, f.size)                 # same for every source
+    profile = np.exp(-0.5 * ((f - nu0) / (width / 2.355)) ** 2)
+    lnS += band_cal - depth_per_z * z[:, None] * profile
+    S = np.exp(lnS)
+    E = noise * S
+    S = S + rng.normal(0, 1, S.shape) * E
+    return f, S, E, z
+
+
+def selftest():
+    cfg = Config(n_boot=100)
+    print("Null injection (no feature):")
+    f, S, E, z = synthetic(depth_per_z=0.0)
+    r0 = analyse(cfg, f, S, E, z, plot=False)
+    b0 = r0["tests"][0]["trend"]
+    print("\nInjected feature, 1% per unit z at line centre:")
+    f, S, E, z = synthetic(depth_per_z=0.01)
+    r1 = analyse(cfg, f, S, E, z, plot=False)
+    b1 = r1["tests"][0]["trend"]
+    print(f"\nnull slope {b0['b']:+.4f}+/-{b0['sb']:.4f}; injected slope {b1['b']:+.4f}+/-{b1['sb']:.4f}")
+    passed = abs(b0["b"]) < 4 * b0["sb"] and b1["b"] < -4 * b1["sb"]
+    print("SELFTEST", "PASSED" if passed else "FAILED")
+    return passed
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("cmd", choices=["download", "analyse", "selftest"])
+    p.add_argument("--curved", action="store_true", help="include curvature in the reference fit")
+    a = p.parse_args()
+    cfg = Config(curved=a.curved)
+    if a.cmd == "download":
+        download(cfg)
+    elif a.cmd == "analyse":
+        analyse(cfg)
+    else:
+        sys.exit(0 if selftest() else 1)
+
+
+if __name__ == "__main__":
+    main()
