@@ -70,19 +70,23 @@ def sample_spacing(ds, start, stop):
     names = [p["name"] for p in info.get("parameters", [])]
     time_name = names[0]
     want = ",".join(names[:2]) if len(names) > 1 else time_name
+    text, why = None, "no response"
     for keys in (dict(dataset=ds, start=start, stop=stop),            # HAPI 3
                  {"id": ds, "time.min": start, "time.max": stop}):    # HAPI 2
         try:
             r = requests.get(f"{HAPI}/data", params=dict(keys, parameters=want, format="csv"),
                              timeout=TIMEOUT)
             if r.status_code == 200 and r.text.strip():
+                text = r.text
                 break
+            why = f"HTTP {r.status_code}: {r.text[:120]!r}"
         except requests.RequestException as e:
-            last = e
-    else:
-        return dict(error=f"no data returned ({r.status_code if 'r' in dir() else last})")
+            why = str(e)
+    if text is None:
+        return dict(error=f"no data returned ({why})")
+    r_text = text
     times = []
-    for line in io.StringIO(r.text):
+    for line in io.StringIO(r_text):
         t = line.split(",", 1)[0].strip()
         if t and t[0].isdigit():
             times.append(np.datetime64(t.rstrip("Z")))
