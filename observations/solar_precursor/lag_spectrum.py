@@ -325,6 +325,13 @@ def lag_curves(w, band, on, pk, rho, cfg, taus, inject=None, fc=None, tmpl=None)
             sel = (t[:, j] > on[j] - L - 1.5 * box) & (t[:, j] < on[j] - L + 1.5 * box)
             eS[sel, j] += amp * pk[j]
         x = (eS[:, j] - rho[j] * eZ[:, j]) / pk[j]
+        # Subtract this burst's own pre-onset baseline, so a uniform offset
+        # (activity before bursts that quiet windows lack) cancels; what remains
+        # is extra power at particular lags.
+        ref = (t[:, j] >= on[j] - 1300) & (t[:, j] <= on[j] - cfg.gap) & np.isfinite(x)
+        if ref.sum() < 5:
+            continue
+        x = x - np.median(x[ref])
         for i, tau in enumerate(taus):
             c = on[j] - tau
             sel = (np.abs(t[:, j] - c) <= box / 2) & np.isfinite(x)
@@ -356,6 +363,11 @@ def run(cfg, bursts, quiet, inject=None, label="run"):
     for b in bursts:
         params.append({k: band_params(b, k, cfg) for k, _ in bands})
     fc = {k: (bursts[0][f"{k}_fc"]) for k, _ in bands}
+    for k, name in (("r1", "RAD1"), ("r2", "RAD2")):
+        cnt = np.sum([np.isfinite(prm[k][0]) for prm in params], axis=0)
+        nfin = np.sum([np.isfinite(b[f"{k}_eZ"]).mean() for b in bursts]) / max(len(bursts), 1)
+        print(f"  {name}: bursts with a usable onset per band {cnt.tolist()} "
+              f"(bands at {[round(f/1e3) for f in fc[k]]} kHz); finite data fraction {nfin:.2f}", flush=True)
     def stack(windows, use_params, inj):
         per = {k: [] for k, _ in bands}
         for w, prm in zip(windows, use_params):
