@@ -4,3 +4,5 @@ __pycache__/
 .pytest_cache/
 runs/**/checkpoint_*.npz
 runs/**/*.npz
+!runs/m1_bag/**/*.png
+!runs/m1_bag/**/family.json
