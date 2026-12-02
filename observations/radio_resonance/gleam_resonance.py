@@ -717,15 +717,19 @@ def step_fit(z, r, sg, za, min_side=80, clip=5.0):
     if H.sum() < min_side or (1 - H).sum() < min_side:
         return np.nan, np.nan
     A = np.column_stack([np.ones_like(z), z, H])
-    w = 1 / sg ** 2
-    cov = np.linalg.inv(A.T @ (A * w[:, None]))
-    coef = cov @ (A.T @ (w * r))
-    chi2 = np.sum(w * (r - A @ coef) ** 2) / max(len(r) - 3, 1)
+    s2int = 0.0
+    for _ in range(3):   # add intrinsic scatter until chi2/dof ~ 1
+        w = 1 / (sg ** 2 + s2int)
+        cov = np.linalg.inv(A.T @ (A * w[:, None]))
+        coef = cov @ (A.T @ (w * r))
+        res = r - A @ coef
+        s2int = max(0.0, np.median(res ** 2) / 0.455 - np.median(sg ** 2))
+    chi2 = np.sum(w * res ** 2) / max(len(r) - 3, 1)
     return float(coef[2]), float(np.sqrt(cov[2, 2] * max(chi2, 1.0)))
 
 
 def sweep(cfg: Config, freqs=None, S=None, E=None, z=None, plot=True,
-          nu0_grid=None, za_range=(0.02, 3.5), quiet=False):
+          nu0_grid=None, za_range=(0.02, 3.5), quiet=False, n_shuffle=30):
     """Map of step amplitude A(nu0, z_a) and its combination over z_a.
 
     Uniform vacuum resonance at nu0: A < 0 in every band below nu0 (a stripe
@@ -740,7 +744,6 @@ def sweep(cfg: Config, freqs=None, S=None, E=None, z=None, plot=True,
     print("Per-band residuals ...", flush=True)
     R, Sig = band_residuals(freqs, S, E, cfg)
     rng = np.random.default_rng(cfg.seed + 11)
-    zs = rng.permutation(z)
 
     def run(zz):
         cells, comb = [], []
@@ -763,20 +766,40 @@ def sweep(cfg: Config, freqs=None, S=None, E=None, z=None, plot=True,
         return cells, comb
 
     cells, comb = run(z)
-    cells0, comb0 = run(zs)
-    sig = np.array([c["A"] / c["err"] for c in comb])
-    sig0 = np.array([c["A"] / c["err"] for c in comb0])
+    # Empirical null: repeat with shuffled redshifts; significance of each nu0
+    # is measured against the spread of the shuffled amplitudes at that nu0.
+    nulls = []
+    for k in range(n_shuffle):
+        _, cb = run(rng.permutation(z))
+        nulls.append({c["nu0"]: c["A"] for c in cb})
+        if not quiet and (k + 1) % 10 == 0:
+            print(f"  shuffle {k+1}/{n_shuffle}", flush=True)
+    for c in comb:
+        a0 = np.array([nl[c["nu0"]] for nl in nulls if c["nu0"] in nl])
+        c["null_mean"], c["null_std"] = float(a0.mean()), float(a0.std(ddof=1))
+        c["sig_emp"] = (c["A"] - c["null_mean"]) / c["null_std"]
+        c["sig_formal"] = c["A"] / c["err"]
+    # Look-elsewhere: most negative empirical significance in each shuffle.
+    worst = []
+    for i in range(n_shuffle):
+        vals = [(nulls[i][c["nu0"]] - c["null_mean"]) / c["null_std"] for c in comb if c["nu0"] in nulls[i]]
+        worst.append(min(vals))
+    sig = np.array([c["sig_emp"] for c in comb])
+    comb0 = [dict(nu0=c["nu0"], A=nulls[0].get(c["nu0"], np.nan)) for c in comb]
     if not quiet:
-        print("\n  nu0 (MHz)  A_combined          sigma   bands")
-        for c, sg_ in zip(comb, sig):
-            flag = "  <--" if abs(sg_) > 3 else ""
-            print(f"  {c['nu0']:7.1f}   {c['A']:+.4f} +/- {c['err']:.4f}  {sg_:+5.1f}   {c['nb']}{flag}")
-    print(f"\n  data:     most negative {sig.min():+.1f} sigma at {comb[int(sig.argmin())]['nu0']:.0f} MHz;"
-          f" scatter {sig.std():.2f}")
-    print(f"  shuffled: most negative {sig0.min():+.1f} sigma; scatter {sig0.std():.2f}"
-          "  (the data must beat this to count)")
+        print("\n  nu0 (MHz)  A_combined   null spread   sig_emp  (formal)  bands")
+        for c in comb:
+            flag = "  <--" if abs(c["sig_emp"]) > 3 else ""
+            print(f"  {c['nu0']:7.1f}   {c['A']:+.4f}    {c['null_std']:.4f}     {c['sig_emp']:+5.1f}"
+                  f"   ({c['sig_formal']:+5.1f})   {c['nb']}{flag}")
+    worst = np.array(worst)
+    print(f"\n  data: most negative {sig.min():+.1f} (empirical sigma) at "
+          f"{comb[int(sig.argmin())]['nu0']:.0f} MHz")
+    print(f"  shuffles: most negative per scan, median {np.median(worst):+.1f}, "
+          f"worst {worst.min():+.1f}  (the data must beat this to count)")
+    print(f"  fraction of shuffles with a deeper minimum: {np.mean(worst <= sig.min()):.2f}")
     res = dict(config=asdict(cfg), combined=comb, combined_shuffled=comb0,
-               cells=cells, cells_shuffled=cells0)
+               cells=cells, shuffle_minima=worst.tolist())
     with open(OUT / f"sweep{'_curved' if cfg.curved else ''}.json", "w") as fh:
         json.dump(res, fh, indent=1, default=float)
     if plot:
@@ -790,15 +813,15 @@ def _plot_sweep(res, cfg):
     import matplotlib.pyplot as plt
     fig, (a1, a2) = plt.subplots(2, 1, figsize=(7.5, 7), sharex=True,
                                  gridspec_kw=dict(height_ratios=[1, 1.3]))
-    for key, lab, st in [("combined", "data", dict(lw=1.6)),
-                         ("combined_shuffled", "redshifts shuffled", dict(lw=1, alpha=0.5))]:
-        x = [c["nu0"] for c in res[key]]
-        y = [c["A"] / c["err"] for c in res[key]]
-        a1.plot(x, y, marker=".", label=lab, **st)
+    x = [c["nu0"] for c in res["combined"]]
+    a1.plot(x, [c["sig_emp"] for c in res["combined"]], marker=".", lw=1.6, label="data")
+    a1.plot(x, [(q["A"] - c["null_mean"]) / c["null_std"]
+                for q, c in zip(res["combined_shuffled"], res["combined"])],
+            marker=".", lw=1, alpha=0.5, label="one shuffle")
     a1.axhline(0, color="k", lw=0.6)
-    for v in (-3, 3):
-        a1.axhline(v, color="gray", lw=0.5, ls=":")
-    a1.set_ylabel("combined step / sigma\n(negative = absorption)")
+    w = np.median(res["shuffle_minima"])
+    a1.axhline(w, color="gray", lw=0.6, ls="--", label="median shuffle minimum")
+    a1.set_ylabel("combined step, empirical sigma\n(negative = absorption)")
     a1.legend(fontsize=8)
     c = res["cells"]
     sc = a2.scatter([q["nu0"] for q in c], [q["za"] for q in c],
@@ -829,12 +852,12 @@ def selftest_sweep():
     cfg = Config(curved=True, n_boot=50)
     grid = np.geomspace(90, 400, 30)
     print("Null:")
-    r0 = sweep(cfg, *synthetic_sweep(depth=0.0), plot=False, nu0_grid=grid, quiet=True)
+    r0 = sweep(cfg, *synthetic_sweep(depth=0.0), plot=False, nu0_grid=grid, quiet=True, n_shuffle=15)
     print("\nInjected 1% line at nu0 = 150 MHz:")
-    r1 = sweep(cfg, *synthetic_sweep(depth=0.01), plot=False, nu0_grid=grid, quiet=True)
-    s1 = np.array([c["A"] / c["err"] for c in r1["combined"]])
+    r1 = sweep(cfg, *synthetic_sweep(depth=0.01), plot=False, nu0_grid=grid, quiet=True, n_shuffle=15)
+    s1 = np.array([c["sig_emp"] for c in r1["combined"]])
     best = r1["combined"][int(s1.argmin())]["nu0"]
-    s0 = np.array([c["A"] / c["err"] for c in r0["combined"]])
+    s0 = np.array([c["sig_emp"] for c in r0["combined"]])
     ok = abs(best - 150) / 150 < 0.08 and s1.min() < -5 and abs(s0).max() < 4.5
     print(f"\nrecovered nu0 = {best:.0f} MHz at {s1.min():+.1f} sigma; null max |sigma| {abs(s0).max():.1f}")
     print("SWEEP SELFTEST", "PASSED" if ok else "FAILED")
