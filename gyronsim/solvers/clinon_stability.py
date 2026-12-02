@@ -32,15 +32,19 @@ def _pointwise_laplacian(g: Grid, K, k):
     return -sp.diags(1.0 / dV) @ (K + sp.diags(k**2 * dV / g.R.ravel() ** 2))
 
 
-def build(g: Grid, h0, A_norm, omega, N, alpha, m, xi, mu, J, contact_tol=1e-8):
-    """Assemble (B, C, free_index) for azimuthal number J."""
+def build(g: Grid, h0, A_norm, omega, N, alpha, m, xi, mu, J, contact_tol=1e-8, floor_eps=None):
+    """Assemble (B, C, free_index) for azimuthal number J.
+
+    floor_eps: if the bag was computed with the smooth floor, pass the same eps. Then h0 > 0
+    everywhere, every cell is free, and Pi gains eps * eta / h0.
+    """
     n = g.nr * g.nz
     K = stiffness(g)
     c2 = (1.0 + alpha * h0).ravel()
     A = (np.sqrt(N / omega) * A_norm).ravel()      # Int A^2/c^2 = N/omega
     kap = alpha / c2**2                              # -d(1/c^2)/dh
 
-    free = h0.ravel() > contact_tol
+    free = h0.ravel() > (-1.0 if floor_eps else contact_tol)
     fidx = np.flatnonzero(free)
     cidx = np.flatnonzero(~free)
     f = fidx.size
@@ -72,6 +76,8 @@ def build(g: Grid, h0, A_norm, omega, N, alpha, m, xi, mu, J, contact_tol=1e-8):
     # Pi = (2 - 2 xi^2 LD - alpha^2 w^2 A^2 / c^6) eta + (alpha/2) i w (A/c^4) P (a - i w u - b - i w v)
     q = 0.5 * alpha * 1j * w * Af / c2f**2
     Pi_eta = 2.0 * I_f - 2.0 * xi**2 * LD - D(alpha**2 * w**2 * Af**2 / c2f**3)
+    if floor_eps:
+        Pi_eta = Pi_eta + D(floor_eps / h0.ravel()[fidx])
     row_e = [LN @ D(q * (-1j * w)) @ P, LN @ D(q * (-1j * w)) @ P, LN @ Pi_eta,
              LN @ D(q) @ P, LN @ D(-q) @ P, Z]
     C = sp.bmat([row_u, row_v, row_e0, row_a, row_b, row_e], format="csc").astype(complex)

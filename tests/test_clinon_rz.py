@@ -69,3 +69,16 @@ def test_obstacle_kkt():
     assert contact.any()
     assert np.abs(res[inner & ~near]).max() < 0.02          # equation holds where h > 0
     assert res[inner & contact].min() > -1e-6              # bound active only where pushed down
+
+
+def test_smooth_floor_solver():
+    g = cr.Grid(nr=30, nz=60, rmax=3.0, zmax=3.0)
+    h = cr.solve_floor(g, np.zeros(g.shape), xi=0.3, eps=0.05)
+    np.testing.assert_allclose(h, 1.0, atol=1e-10)                 # no forcing: vacuum
+    S = 4.0 * np.exp(-(g.R**2 + g.z[:, None] ** 2))
+    h = cr.solve_floor(g, S, xi=0.3, eps=0.05)
+    assert h.min() > 0 and h.min() < 1e-6                          # deep but positive core
+    lap = (np.gradient(np.gradient(h, g.dz, axis=0), g.dz, axis=0)
+           + np.gradient(g.R * np.gradient(h, g.dr, axis=1), g.dr, axis=1) / g.R)
+    res = (h - 1) - 0.09 * lap + 0.025 * np.log(h) + S
+    assert np.abs(res[3:-3, 3:-3]).max() < 0.05 * np.abs(S).max()  # equation holds (O(dx^2) check)

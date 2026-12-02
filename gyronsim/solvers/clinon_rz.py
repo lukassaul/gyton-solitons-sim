@@ -178,6 +178,50 @@ def solve_obstacle(g: Grid, rhs, xi, h0=None, sweeps=400, omega_sor=1.8, tol=1e-
     return h, delta
 
 
+# ------------------------------------------------------------------- the smooth floor
+def floor_energy_density(h, eps):
+    """Smooth floor: eps (h ln h - h + 1). Convex, zero at h = 1, slope -> -inf as h -> 0.
+
+    Physically: the mixing entropy of the labels at a small effective temperature eps, which
+    keeps h > 0 everywhere and replaces the hard bound h >= 0 (recovered as eps -> 0).
+    """
+    return eps * (h * np.log(h) - h + 1.0)
+
+
+def solve_floor(g: Grid, S, xi, eps, h0=None, K=None, tol=1e-10, max_newton=80):
+    """Solve (h - 1) - xi^2 Lap h + (eps/2) ln h = -S, h = 1 on outer faces, h > 0.
+
+    Newton in phi = ln h (so h = e^phi > 0 always), with a backtracking line search.
+    r-weighted form, q = e^phi - 1 vanishing on the outer faces:
+        R(phi) = (dV + xi^2 K) q + dV ((eps/2) phi + S) = 0,
+        dR/dphi = (dV + xi^2 K) diag(e^phi) + dV eps/2.
+    """
+    K = stiffness(g) if K is None else K
+    dV = g.dV.ravel()
+    A0 = (sp.diags(dV) + xi**2 * K).tocsr()
+    phi = np.log(np.maximum((np.ones(g.shape) if h0 is None else h0).ravel(), 1e-300))
+    s = S.ravel()
+
+    def resid(p):
+        return A0 @ np.expm1(p) + dV * (0.5 * eps * p + s)
+
+    R = resid(phi)
+    for _ in range(max_newton):
+        if np.max(np.abs(R / dV)) < tol:
+            break
+        Jm = A0 @ sp.diags(np.exp(phi)) + sp.diags(0.5 * eps * dV)
+        dphi = spla.spsolve(Jm.tocsc(), -R)
+        t, r0 = 1.0, np.linalg.norm(R / dV)
+        while t > 1e-4:
+            Rn = resid(phi + t * dphi)
+            if np.linalg.norm(Rn / dV) < (1 - 1e-4 * t) * r0:
+                break
+            t *= 0.5
+        phi = phi + t * dphi
+        R = resid(phi)
+    return np.exp(phi).reshape(g.shape)
+
+
 # ---------------------------------------------------------------------------- the bag
 @dataclass
 class BagResult:
@@ -197,10 +241,13 @@ class BagResult:
         return self.energy_wave + self.energy_bag
 
 
-def bag_energy(g, h, xi):
+def bag_energy(g, h, xi, eps=None):
     gr = np.gradient(h, g.dr, axis=1)
     gz = np.gradient(h, g.dz, axis=0)
-    return g.integrate((h - 1.0) ** 2 + xi**2 * (gr**2 + gz**2))
+    e = (h - 1.0) ** 2 + xi**2 * (gr**2 + gz**2)
+    if eps:
+        e = e + floor_energy_density(h, eps)
+    return g.integrate(e)
 
 
 def seed_torus(g, R0, a0):
@@ -210,8 +257,11 @@ def seed_torus(g, R0, a0):
 
 
 def solve_bag(g, alpha, m, N, xi, h0, omega_guess, damping=0.3, max_iter=200, tol=1e-6,
-              anderson=6, etol=3e-3, window=20, log=None):
+              anderson=6, etol=3e-3, window=20, floor_eps=None, log=None):
     """Self-consistent bag at fixed wave action N. Returns BagResult.
+
+    floor_eps: None for the hard bound h >= 0 (obstacle problem); a positive number for the
+    smooth floor eps (h ln h - h + 1), which keeps h > 0 and the problem smooth.
 
     Fixed-point map G(h) = obstacle solution for the current trapped mode. Iterated with
     Anderson acceleration of depth `anderson` (0 = plain damped iteration), projected onto h >= 0.
@@ -226,7 +276,10 @@ def solve_bag(g, alpha, m, N, xi, h0, omega_guess, damping=0.3, max_iter=200, to
         omega, A, loc = trapped_mode(g, h, alpha, m, omega, K=K)
         c2 = 1.0 + alpha * h
         S = N * omega * alpha * A**2 / (4 * c2**2)
-        h_new, _ = solve_obstacle(g, 1.0 - S, xi, h0=h)
+        if floor_eps:
+            h_new = solve_floor(g, S, xi, floor_eps, h0=h, K=K)
+        else:
+            h_new, _ = solve_obstacle(g, 1.0 - S, xi, h0=h)
         f = (h_new - h).ravel()
         dh = float(np.max(np.abs(f)))
         if anderson:
@@ -239,10 +292,10 @@ def solve_bag(g, alpha, m, N, xi, h0, omega_guess, damping=0.3, max_iter=200, to
                 x = h.ravel() + damping * f - (dH + damping * dF) @ gamma
             else:
                 x = h.ravel() + damping * f
-            h = np.clip(x.reshape(g.shape), 0.0, None)
+            h = np.clip(x.reshape(g.shape), 1e-12 if floor_eps else 0.0, None)
         else:
             h = (1 - damping) * h + damping * h_new
-        Ew, Eb = N * omega, bag_energy(g, h, xi)
+        Ew, Eb = N * omega, bag_energy(g, h, xi, floor_eps)
         hist.append({"it": it, "omega": float(omega), "E": float(Ew + Eb), "dh": dh, "loc": float(loc)})
         if log:
             log(f"it {it:3d}  omega {omega:.6f}  E {Ew + Eb:.6f}  dh {dh:.2e}  loc {loc:.3f}")
@@ -260,4 +313,4 @@ def solve_bag(g, alpha, m, N, xi, h0, omega_guess, damping=0.3, max_iter=200, to
         if loc < 0.2:  # the bag has dissolved: below threshold
             break
     omega, A, loc = trapped_mode(g, h, alpha, m, omega, K=K)
-    return BagResult(h, A, omega, N, N * omega, bag_energy(g, h, xi), loc, it, converged, hist)
+    return BagResult(h, A, omega, N, N * omega, bag_energy(g, h, xi, floor_eps), loc, it, converged, hist)
