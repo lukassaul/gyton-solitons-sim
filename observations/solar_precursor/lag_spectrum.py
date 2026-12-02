@@ -87,6 +87,27 @@ def download(band, day):
     return dest
 
 
+def per_sample_freq(freq, shape):
+    """FREQUENCY may be one list for all records or one per record (RAD1 list mode)."""
+    freq = np.asarray(freq, float)
+    if freq.size == shape[1]:
+        return np.broadcast_to(freq.ravel(), shape)
+    if freq.size == shape[0] * shape[1]:
+        return freq.reshape(shape)
+    raise ValueError(f"FREQUENCY shape {freq.shape} does not match data {shape}")
+
+
+def bin_by_freq(a, idx, nb):
+    """Mean of finite samples per record in each band bin; idx may vary per record."""
+    out = np.full((a.shape[0], nb), np.nan)
+    for b in range(nb):
+        m = (idx == b) & np.isfinite(a)
+        n = m.sum(axis=1)
+        tot = np.where(m, a, 0.0).sum(axis=1)
+        out[:, b] = np.where(n > 0, tot / np.maximum(n, 1), np.nan)
+    return out
+
+
 def read_band(path, band):
     """Per-sample arrays on the band's fixed bins: t_abs [nrec] (s from J2000),
     tch [nrec, nb] sample times, eS, eZ [nrec, nb] fractional excesses."""
@@ -94,22 +115,21 @@ def read_band(path, band):
     c = cdflib.CDF(str(path))
     ep = np.asarray(c.varget("Epoch"), dtype=np.int64)
     t = ep.astype(float) * 1e-9
-    freq = np.asarray(c.varget("FREQUENCY"), float).ravel()
     get = lambda v: np.asarray(c.varget(v), float)
     S, SP, Z = get("PSD_V2_S"), get("PSD_V2_SP"), get("PSD_V2_Z")
-    mode = np.asarray(c.varget("RECEIVER_MODE"))
-    tim = get("TIMING_S")
-    ok_mode = (mode == 2) | ((mode == 3) & (band == "rad1"))
+    F = per_sample_freq(get("FREQUENCY"), S.shape)
+    mode = np.asarray(c.varget("RECEIVER_MODE")).reshape(S.shape)
+    tim = get("TIMING_S").reshape(S.shape)
+    # RAD2 sweeps (mode 2); RAD1 runs a 32-frequency list (mode 1 on these days, 3 in older files).
+    ok_mode = (mode == 2) | (((mode == 1) | (mode == 3)) & (band == "rad1"))
     for a in (S, SP, Z):
-        a[(a <= 0) | ~np.isfinite(a) | (a > 1e20) | ~ok_mode] = np.nan
+        a[(a <= 0) | ~np.isfinite(a) | (a > 1e20) | ~ok_mode | ~(F > 0)] = np.nan
     tim[~np.isfinite(tim) | (np.abs(tim) > 300)] = 0.0
     xs = 0.5 * (S + SP)
     edges = EDGES[band]
-    idx = np.digitize(freq, edges) - 1
     nb = len(edges) - 1
-    def binned(a):
-        return np.column_stack([np.nanmean(a[:, idx == b], axis=1) if (idx == b).any()
-                                else np.full(len(t), np.nan) for b in range(nb)])
+    idx = np.digitize(np.where(F > 0, F, -1.0), edges) - 1
+    binned = lambda a: bin_by_freq(a, idx, nb)
     xs_b, z_b = binned(xs), binned(Z)
     tch = t[:, None] + binned(tim)
     trel = t - t[0]
@@ -145,6 +165,14 @@ def diag_band(day, band):
     c = cdflib.CDF(str(p))
     mode = np.asarray(c.varget("RECEIVER_MODE")); cfgm = np.asarray(c.varget("SENSOR_CONFIG"))
     S = np.asarray(c.varget("PSD_V2_S"), float); freq = np.asarray(c.varget("FREQUENCY"), float).ravel()
+    freq = freq[freq > 0]
+    for v in ("FREQUENCY", "RECEIVER_MODE", "SENSOR_CONFIG"):
+        try:
+            at = c.varattsget(v)
+            print(f"  {v} shape {np.shape(c.varget(v))}: " +
+                  "; ".join(f"{k}={at[k]}" for k in ("CATDESC", "VAR_NOTES", "FIELDNAM") if k in at))
+        except Exception as e:
+            print(f"  {v}: {e}")
     vals, cnts = np.unique(mode, return_counts=True)
     print(f"{band} {day}: records {S.shape[0]}, channels {S.shape[1]}, freq {freq.min():.4g}..{freq.max():.4g} Hz")
     print(f"  RECEIVER_MODE counts: {dict(zip(vals.tolist(), cnts.tolist()))}")
