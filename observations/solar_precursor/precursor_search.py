@@ -68,8 +68,9 @@ class Cfg:
     iso_after: float = 600.0
     harmonic: float = 2.0          # emission at harmonic of local plasma frequency
     min_lead: float = 60.0         # skip |L| below this (degenerate with the burst itself)
-    lg_grid: tuple = tuple(np.geomspace(30, 3e6, 61))
-    n_null: int = 40
+    lg_grid: tuple = tuple(np.geomspace(30, 3e6, 31))
+    n_null: int = 30
+    n_bands: int = 24              # channels are averaged into this many log-spaced bands
     seed: int = 7
 
 
@@ -318,10 +319,32 @@ def window_stats(w, tmpl_from, cfg, lg_grid, inject=None):
     return num, den
 
 
+def rebin(w, nb):
+    """Average a window's channels into nb log-spaced frequency bands
+    (cuts run time; a precursor spans many channels anyway)."""
+    f = np.asarray(w["freq"], float)
+    if len(f) <= nb:
+        return w
+    edges = np.geomspace(f.min(), f.max() * 1.0001, nb + 1)
+    idx = np.digitize(f, edges) - 1
+    out = dict(w)
+    cols = [np.where(idx == b)[0] for b in range(nb)]
+    cols = [c for c in cols if len(c)]
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        for k in ("eS", "eZ", "dts"):
+            out[k] = np.column_stack([np.nanmean(w[k][:, c], axis=1) for c in cols])
+        out["freq"] = np.array([np.exp(np.mean(np.log(f[c]))) for c in cols])
+    return out
+
+
 def search(cfg, inject=None, files=None):
     rng = np.random.default_rng(cfg.seed)
-    bursts = files["bursts"] if files else [dict(np.load(f)) for f in sorted(glob.glob(str(WIN / "burst_*.npz")))]
-    quiet = files["quiet"] if files else [dict(np.load(f)) for f in sorted(glob.glob(str(WIN / "quiet_*.npz")))]
+    bursts = files["bursts"] if files else [rebin(dict(np.load(f)), cfg.n_bands) for f in sorted(glob.glob(str(WIN / "burst_*.npz")))]
+    quiet = files["quiet"] if files else [rebin(dict(np.load(f)), cfg.n_bands) for f in sorted(glob.glob(str(WIN / "quiet_*.npz")))]
+    import warnings
+    warnings.simplefilter("ignore", RuntimeWarning)
     if not bursts or not quiet:
         sys.exit("No windows; run 'fetch' first.")
     lg = np.array(cfg.lg_grid)
@@ -348,6 +371,7 @@ def search(cfg, inject=None, files=None):
         nullA[k] = np.where(d0 > 0, n0 / np.maximum(d0, 1e-30), np.nan)
         if (k + 1) % 10 == 0:
             print(f"  null {k+1}/{cfg.n_null}", flush=True)
+    print("data pass ...", flush=True)
     num = np.zeros(len(lg)); den = np.zeros(len(lg))
     for b in matched:
         n, d = window_stats(b, b, cfg, lg, inject)
