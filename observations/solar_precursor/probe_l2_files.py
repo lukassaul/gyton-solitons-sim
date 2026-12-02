@@ -53,16 +53,19 @@ def report(path):
     import cdflib
     c = cdflib.CDF(str(path))
     info = c.cdf_info()
-    zvars = list(getattr(info, "zVariables", []) or info.get("zVariables", []))
-    rvars = list(getattr(info, "rVariables", []) or info.get("rVariables", []))
+    def field(obj, name, default=None):
+        if isinstance(obj, dict):
+            return obj.get(name, default)
+        return getattr(obj, name, default)
+    zvars = list(field(info, "zVariables", []) or [])
+    rvars = list(field(info, "rVariables", []) or [])
     print(f"  file {path.name}: {len(zvars)} zVariables, {len(rvars)} rVariables")
     for v in zvars + rvars:
         try:
             vi = c.varinq(v)
-            shape = getattr(vi, "Dim_Sizes", None) or vi.get("Dim_Sizes")
-            nrec = getattr(vi, "Last_Rec", None)
-            nrec = vi.get("Last_Rec") if nrec is None else nrec
-            att = c.varattsget(v)
+            shape = field(vi, "Dim_Sizes")
+            nrec = field(vi, "Last_Rec")
+            att = c.varattsget(v) or {}
             desc = str(att.get("CATDESC", att.get("FIELDNAM", "")))[:70]
             units = att.get("UNITS", "")
             print(f"    {v:<26s} dims={str(shape):<10s} recs={str(nrec):<8s} units={str(units):<10s} {desc}")
@@ -82,7 +85,7 @@ def report(path):
                           f"min {d.min()*scale:.4g} s, n={t.size}")
             except Exception as e:
                 print(f"    {v} spacing: {e}")
-    g = c.globalattsget()
+    g = c.globalattsget() or {}
     for k in ("Data_type", "Descriptor", "TEXT", "Logical_source_description"):
         if k in g:
             print(f"    global {k}: {str(g[k])[:300]}")
