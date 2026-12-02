@@ -66,7 +66,7 @@ REDSHIFT_CATALOGS = {
 }
 
 
-def download(cfg: Config) -> None:
+def download(cfg: Config, source: str = "auto") -> None:
     from astropy.table import Table, vstack
     import astropy.units as u
     from astroquery.xmatch import XMatch
@@ -74,7 +74,7 @@ def download(cfg: Config) -> None:
     OUT.mkdir(exist_ok=True)
     gleam_path = OUT / "gleam_egc.fits"
     if not gleam_path.exists():
-        t = _fetch_gleam()
+        t = _fetch_gleam(source)
         t.write(gleam_path, overwrite=True)
     gleam = Table.read(gleam_path)
     ra, dec = _radec_cols(gleam)
@@ -90,6 +90,8 @@ def download(cfg: Config) -> None:
         xmatch_ok = True
     except OSError:
         print("CDS XMatch host unreachable; skipping it.")
+        xmatch_ok = False
+    if source == "heasarc":
         xmatch_ok = False
     for name, (vtab, zcol) in (REDSHIFT_CATALOGS.items() if xmatch_ok else []):
         print(f"Cross-matching with {name} ({vtab}) within {cfg.match_radius_arcsec}\" ...")
@@ -149,13 +151,33 @@ TAP_SERVICES = [  # (url, table name)
 VIZIER_MIRRORS = ["vizier.cds.unistra.fr", "vizier.iucaa.in", "vizieridia.saao.ac.za"]
 
 
-def _fetch_gleam():
+def _reachable(url, timeout=10):
+    """Quick TCP check so dead servers are skipped instead of hanging."""
+    import socket
+    from urllib.parse import urlparse
+    u = urlparse(url if "://" in url else "https://" + url)
+    port = u.port or (443 if u.scheme == "https" else 80)
+    try:
+        socket.create_connection((u.hostname, port), timeout=timeout).close()
+        return True
+    except OSError as e:
+        print(f"  {u.hostname}:{port} unreachable ({e}); skipping")
+        return False
+
+
+def _fetch_gleam(source="auto"):
     """GLEAM EGC, trying in turn: CDS archive file, TAP (VizieR, HEASARC),
-    VizieR mirrors. Prints why each route failed."""
+    VizieR mirrors. Prints why each route failed. source='heasarc' goes
+    straight to HEASARC."""
     from astropy.table import Table
     from astropy.utils.data import download_file
     print("Downloading GLEAM EGC (VIII/100), ~307k rows ...")
-    for base in CDS_FTP_HOSTS:
+    hosts = [] if source == "heasarc" else CDS_FTP_HOSTS
+    taps = [t for t in TAP_SERVICES if source != "heasarc" or "heasarc" in t[0]]
+    mirrors = [] if source == "heasarc" else VIZIER_MIRRORS
+    for base in hosts:
+        if not _reachable(base):
+            continue
         try:
             readme = download_file(base + "ReadMe", cache=True)
             dat = None
@@ -173,7 +195,9 @@ def _fetch_gleam():
             print(f"  {base}: {e}")
     try:
         import pyvo
-        for url, table in TAP_SERVICES:
+        for url, table in taps:
+            if not _reachable(url):
+                continue
             try:
                 print(f"  TAP {url} ...")
                 svc = pyvo.dal.TAPService(url)
@@ -189,7 +213,9 @@ def _fetch_gleam():
     except ImportError:
         print("  pyvo not installed; skipping TAP")
     from astroquery.vizier import Vizier
-    for server in VIZIER_MIRRORS:
+    for server in mirrors:
+        if not _reachable(server):
+            continue
         try:
             print(f"  VizieR {server} ...")
             v = Vizier(row_limit=-1, columns=["**"], timeout=600, vizier_server=server)
@@ -493,12 +519,14 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("cmd", choices=["download", "analyse", "selftest"])
     p.add_argument("--curved", action="store_true", help="include curvature in the reference fit")
+    p.add_argument("--source", choices=["auto", "heasarc"], default="auto",
+                   help="download route; 'heasarc' skips all CDS services")
     a = p.parse_args()
     cfg = Config(curved=a.curved)
     if a.cmd == "analyse" and not (OUT / "redshifts.npz").exists():
         sys.exit("No downloaded data in out/; run 'download' first and check it finished.")
     if a.cmd == "download":
-        download(cfg)
+        download(cfg, a.source)
     elif a.cmd == "analyse":
         analyse(cfg)
     else:
