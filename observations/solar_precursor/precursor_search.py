@@ -68,6 +68,7 @@ class Cfg:
     iso_after: float = 600.0
     harmonic: float = 2.0          # emission at harmonic of local plasma frequency
     min_lead: float = 60.0         # skip |L| below this (degenerate with the burst itself)
+    gap: float = 0.0               # exclude data within this many s before the burst onset
     lg_grid: tuple = tuple(np.geomspace(30, 3e6, 31))
     n_null: int = 30
     n_bands: int = 24              # channels are averaged into this many log-spaced bands
@@ -251,7 +252,7 @@ def fetch(cfg, start, end, keep_raw=False):
 # The statistic
 # ----------------------------------------------------------------------------
 
-def fit_cell(t, eS, eZ, tmpl_t, tmpl, L, rho):
+def fit_cell(t, eS, eZ, tmpl_t, tmpl, L, rho, gap=0.0):
     """Fit only data before the burst reaches this channel:
         eS = A_S * T(t+L) + c_S,    eZ = A_Z * T(t+L) + c_Z
     and return A = A_S - rho * A_Z (spin-plane-only part) with its variance.
@@ -261,6 +262,9 @@ def fit_cell(t, eS, eZ, tmpl_t, tmpl, L, rho):
     own = np.interp(t, tmpl_t, tmpl, left=0.0, right=0.0)
     pre = own < 0.02
     tail = np.cumsum(own >= 0.02) == 0              # strictly before the burst starts
+    if gap > 0 and (~tail).any():
+        t_on = t[np.argmax(~tail)]
+        tail &= t < t_on - gap
     m = pre & tail & np.isfinite(eS) & np.isfinite(eZ)
     if m.sum() < 25 or np.sum(shifted[m] ** 2) < 0.5 * np.sum(shifted ** 2) or shifted[m].max() < 0.2:
         return None
@@ -279,7 +283,7 @@ def fit_cell(t, eS, eZ, tmpl_t, tmpl, L, rho):
         var = np.linalg.pinv(XX.T @ XX)[0, 0] * np.var(yy - XX @ coef)
         out.append((coef[0], var))
     (aS, vS), (aZ, vZ) = out
-    return aS - rho * aZ, vS + rho ** 2 * vZ
+    return aS - rho * aZ, vS + rho ** 2 * vZ, aZ
 
 
 def window_stats(w, tmpl_from, cfg, lg_grid, inject=None):
@@ -301,6 +305,7 @@ def window_stats(w, tmpl_from, cfg, lg_grid, inject=None):
             eS[:, j] += amp * pkj * np.interp(t + w["dts"][:, j] + L, tt + tmpl_from["dts"][:, j],
                                                T, left=0, right=0)
     vals = [[] for _ in lg_grid]
+    zvals = [[] for _ in lg_grid]
     for j, f in enumerate(freq):
         tzj = tz[:, j]
         pk = np.nanmax(tzj) if np.isfinite(tzj).any() else 0
@@ -316,11 +321,15 @@ def window_stats(w, tmpl_from, cfg, lg_grid, inject=None):
         for i, L in enumerate(L_all):
             if abs(L) < cfg.min_lead or L > cfg.pre - 120 or L < -cfg.post + 120:
                 continue
-            res = fit_cell(t + w["dts"][:, j], eS[:, j], eZ[:, j], tt + tmpl_from["dts"][:, j], T, L, rho)
+            res = fit_cell(t + w["dts"][:, j], eS[:, j], eZ[:, j], tt + tmpl_from["dts"][:, j], T, L, rho,
+                           cfg.gap)
             if res is None or not np.isfinite(res[0]):
                 continue
             vals[i].append(res[0] / pk)          # amplitude relative to the burst peak
-    return np.array([np.mean(v) if v else np.nan for v in vals])
+            zvals[i].append(res[2] / pk)         # ordinary (Z) early emission, for diagnosis
+    a = np.array([np.mean(v) if v else np.nan for v in vals])
+    window_stats.last_z = np.array([np.mean(v) if v else np.nan for v in zvals])
+    return a
 
 
 def combine(per_window, trim=0.1):
@@ -377,26 +386,37 @@ def search(cfg, inject=None, files=None):
     if not matched:
         sys.exit("No quiet windows share a burst's channel set; fetch more days.")
     nullA = np.zeros((cfg.n_null, len(lg)))
+    zrows_null = []
     for k in range(cfg.n_null):
         rows = []
         for b in matched:
             cand = pool[key(b)]
             q = cand[rng.integers(len(cand))]
             rows.append(window_stats(q, b, cfg, lg, inject=None))
+            zrows_null.append(window_stats.last_z)
         nullA[k] = combine(np.array(rows))
         if (k + 1) % 10 == 0:
             print(f"  null {k+1}/{cfg.n_null}", flush=True)
     print("data pass ...", flush=True)
-    per_burst = np.array([window_stats(b, b, cfg, lg, inject) for b in matched])
+    per_burst, zrows = [], []
+    for b in matched:
+        per_burst.append(window_stats(b, b, cfg, lg, inject))
+        zrows.append(window_stats.last_z)
+    per_burst = np.array(per_burst)
     A = combine(per_burst)
+    AZ = combine(np.array(zrows))
+    zn = np.array(zrows_null)
+    AZ0, AZsd = np.nanmean(zn, axis=0), np.nanstd(zn, axis=0, ddof=1) / np.sqrt(max(len(matched), 1))
     mu, sd = np.nanmean(nullA, axis=0), np.nanstd(nullA, axis=0, ddof=1)
     sig = (A - mu) / sd
     nsig = (nullA - mu) / sd
     worst = np.nanmax(nsig, axis=1)
-    print("\n   l_g (m)    A (rel. to burst)   null sd     sigma")
+    zsig = (AZ - AZ0) / AZsd
+    print(f"\n(gap before onset: {cfg.gap:.0f} s)")
+    print("   l_g (m)    A (rel. to burst)   null sd     sigma  |  Z-only early emission (sigma)")
     for i in range(len(lg)):
-        flag = "  <--" if abs(sig[i]) > 3 else ""
-        print(f"  {lg[i]:9.3g}   {A[i]:+.2e}          {sd[i]:.2e}   {sig[i]:+5.1f}{flag}")
+        flag = "  <--" if abs(sig[i]) > 3 else "     "
+        print(f"  {lg[i]:9.3g}   {A[i]:+.2e}          {sd[i]:.2e}   {sig[i]:+5.1f}{flag} |  {AZ[i]:+.2e} ({zsig[i]:+5.1f})")
     best = int(np.nanargmax(sig))
     print(f"\nlargest positive: {sig[best]:+.1f} sigma at l_g = {lg[best]:.3g} m")
     col = per_burst[:, best]
@@ -408,7 +428,8 @@ def search(cfg, inject=None, files=None):
           f" fraction beating the data {np.mean(worst >= sig[best]):.2f}")
     res = dict(config={k: (list(v) if isinstance(v, tuple) else v) for k, v in asdict(cfg).items()},
                lg=lg.tolist(), A=A.tolist(), null_sd=sd.tolist(), sigma=sig.tolist(),
-               null_max=worst.tolist(), inject=inject, n_bursts=len(matched))
+               null_max=worst.tolist(), inject=inject, n_bursts=len(matched),
+               Z_early=AZ.tolist(), Z_early_sigma=zsig.tolist(), gap=cfg.gap)
     return res
 
 
@@ -495,8 +516,9 @@ def main():
     p.add_argument("--lg-max", type=float, default=3e6, help="largest trial l_g (m)")
     p.add_argument("--n-lg", type=int, default=31)
     p.add_argument("--tag", default="", help="suffix for output file names")
+    p.add_argument("--gap", type=float, default=0.0, help="exclude data within this many s before onset")
     a = p.parse_args()
-    cfg = Cfg(harmonic=a.harmonic, lg_grid=tuple(np.geomspace(a.lg_min, a.lg_max, a.n_lg)))
+    cfg = Cfg(harmonic=a.harmonic, gap=a.gap, lg_grid=tuple(np.geomspace(a.lg_min, a.lg_max, a.n_lg)))
     if a.cmd == "selftest":
         sys.exit(0 if selftest() else 1)
     if a.cmd == "fetch":
