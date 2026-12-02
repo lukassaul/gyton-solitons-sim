@@ -309,7 +309,9 @@ def _run_tap(svc, query, maxrec):
     job.raise_if_error()
     url = job.result_uri
     OUT.mkdir(exist_ok=True)
-    dest = OUT / f"tap_result_{abs(hash(query)) % 10**8}.vot"
+    import hashlib
+    dest = OUT / f"tap_result_{hashlib.md5(query.encode()).hexdigest()[:10]}.vot"
+    dest.unlink(missing_ok=True)       # a partial file from an earlier job can't be resumed
     _download_resumable(url, dest)
     from astropy.io.votable import parse_single_table
     print("    parsing ...", flush=True)
