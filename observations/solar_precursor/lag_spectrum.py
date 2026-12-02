@@ -453,7 +453,7 @@ def run(cfg, bursts, quiet, inject=None, label="run"):
         mu, sd = np.nanmean(N, axis=0), np.nanstd(N, axis=0, ddof=1) * infl
         out[k] = dict(X=data[k], mu=mu, sd=sd, sig=(data[k] - mu) / sd)
     lg = np.array(cfg.lg_grid)
-    def model_stat(stacks):
+    def model_stat(stacks):                      # raw diagnostic: mean of the stack along L(f)
         vals = np.full(len(lg), np.nan)
         for i, l in enumerate(lg):
             terms = []
@@ -467,13 +467,41 @@ def run(cfg, bursts, quiet, inject=None, label="run"):
             if len(terms) >= 3:
                 vals[i] = np.mean(terms)
         return vals
-    for k, name in (("r1", "RAD1"), ("r2", "RAD2")):
-        kap = data[k + "_kappa"]
-        if np.isfinite(kap).any():
-            print(f"  {name}: kappa (spin-plane-only excess per unit Z early emission) per band "
-                  f"{np.round(kap, 3).tolist()}")
-    M = model_stat(data)
-    MN = np.array([model_stat(nl) for nl in nulls])
+
+    def profile(L, box):
+        """Expected stacked excess vs tau for a unit precursor 3 boxes long centred at lead L."""
+        lo, hi = taus - box / 2, taus + box / 2
+        return np.clip(np.minimum(hi, L + 1.5 * box) - np.maximum(lo, L - 1.5 * box), 0, None) / box
+
+    def amps(stk):
+        """Per l_g and band: precursor amplitude A from X = kappa*Y + A*profile, fitted jointly,
+        so the leakage term cannot absorb a precursor and vice versa."""
+        cols = [(k, j) for k, _ in bands for j in range(len(fc[k]))]
+        A = np.full((len(lg), len(cols)), np.nan)
+        for c, (k, j) in enumerate(cols):
+            x, y = stk[k + "_X"][j], stk[k + "_Y"][j]
+            m = np.isfinite(x) & np.isfinite(y)
+            if m.sum() < 8:
+                continue
+            box = BOX["rad1" if k == "r1" else "rad2"]
+            for i, l in enumerate(lg):
+                pr = profile(float(ps.lead_time(fc[k][j], l, cfg.harmonic)), box)
+                if (pr[m] > 0.5).sum() < 2:
+                    continue
+                D = np.column_stack([y[m], pr[m]])
+                A[i, c] = np.linalg.lstsq(D, x[m], rcond=None)[0][1]
+        return A
+
+    AD = amps(data)
+    AN = np.array([amps(nl) for nl in nulls])
+    wv = 1.0 / np.nanvar(AN, axis=0, ddof=1)           # band weights from the nulls only
+    wv[~np.isfinite(wv)] = 0.0
+    def combine_amps(A):
+        w = np.where(np.isfinite(A), wv, 0.0)
+        tot = w.sum(axis=-1)
+        return np.where(tot > 0, np.nansum(np.where(np.isfinite(A), A, 0) * w, axis=-1) / np.maximum(tot, 1e-300), np.nan)
+    M = combine_amps(AD)
+    MN = combine_amps(AN)
     MX = model_stat({k: data[k + "_X"] for k, _ in bands})
     MXN = np.array([model_stat({k: nl[k + "_X"] for k, _ in bands}) for nl in nulls])
     MY = model_stat({k: data[k + "_Y"] for k, _ in bands})
@@ -484,7 +512,7 @@ def run(cfg, bursts, quiet, inject=None, label="run"):
     zx = lambda a, an: (a - np.nanmean(an, axis=0)) / (np.nanstd(an, axis=0, ddof=1) * infl)
     sigX, sigY = zx(MX, MXN), zx(MY, MYN)
     print(f"\n[{label}] {len(bursts)} bursts, {len(quiet)} quiet windows, gap {cfg.gap:.0f} s")
-    print("   l_g (m)   residual stat   null sd   sigma  |  raw X sigma | Z early (Y) sigma")
+    print("   l_g (m)   amplitude A   null sd   sigma  |  raw X sigma | Z early (Y) sigma")
     for i in range(len(lg)):
         flag = "  <--" if abs(sig[i]) > 3 else "     "
         print(f"  {lg[i]:9.3g}   {M[i]:+.2e}    {sd[i]:.2e}  {sig[i]:+5.1f}{flag} |  {sigX[i]:+5.1f}      | {sigY[i]:+5.1f}")
