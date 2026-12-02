@@ -35,3 +35,15 @@ The self-test injects a 1% per unit $z$ dip into 60k synthetic sources with per-
 - Null rows (107/115, 189/197, 220/227 MHz) and the shuffled-redshift row must show no trend.
 - Expected size: if the EDGES 0.5 K is absorption of the full extragalactic background, the dip is roughly 0.1–0.5% integrated over the source distribution. Whether that is detectable depends on the systematics above, not on counts.
 - Catalogue column names are detected automatically (`Fint076` / `e_Fint076` in VizieR, `int_flux_076` in the original). If download fails, check the VizieR table names in `REDSHIFT_CATALOGS`.
+
+## If the download fails
+
+The script tries the CDS archive (two hostnames), then TAP services (VizieR, HEASARC), then VizieR mirrors, and prints why each one failed. To check the network directly:
+
+```
+getent hosts cdsarc.cds.unistra.fr vizier.cds.unistra.fr tapvizier.cds.unistra.fr cdsxmatch.u-strasbg.fr
+curl -sI https://cdsarc.cds.unistra.fr/ftp/cats/VIII/100/ReadMe | head -1
+curl -sI https://heasarc.gsfc.nasa.gov/xamin/vo/tap/capabilities | head -1
+```
+
+The redshift cross-match uses the CDS XMatch service (`cdsxmatch.u-strasbg.fr`), so that host must resolve too.

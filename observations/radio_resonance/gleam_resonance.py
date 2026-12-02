@@ -129,34 +129,67 @@ def download(cfg: Config) -> None:
     print(f"Saved {len(gids)} GLEAM sources with redshifts.")
 
 
-CDS_FTP = "https://cdsarc.cds.unistra.fr/ftp/cats/VIII/100/"
+CDS_FTP_HOSTS = ["https://cdsarc.cds.unistra.fr/ftp/cats/VIII/100/",
+                 "https://cdsarc.u-strasbg.fr/ftp/cats/VIII/100/"]
+TAP_SERVICES = [  # (url, table name)
+    ("https://tapvizier.cds.unistra.fr/TAPVizieR/tap", '"VIII/100/gleamegc"'),
+    ("http://tapvizier.cds.unistra.fr/TAPVizieR/tap", '"VIII/100/gleamegc"'),
+    ("https://heasarc.gsfc.nasa.gov/xamin/vo/tap", "gleamegcat"),
+]
+VIZIER_MIRRORS = ["vizier.cds.unistra.fr", "vizier.iucaa.in", "vizieridia.saao.ac.za"]
 
 
 def _fetch_gleam():
-    """GLEAM EGC: the CDS archive file first, VizieR as a fallback."""
+    """GLEAM EGC, trying in turn: CDS archive file, TAP (VizieR, HEASARC),
+    VizieR mirrors. Prints why each route failed."""
     from astropy.table import Table
     from astropy.utils.data import download_file
-    print("Downloading GLEAM EGC from the CDS archive (VIII/100), ~307k rows ...")
+    print("Downloading GLEAM EGC (VIII/100), ~307k rows ...")
+    for base in CDS_FTP_HOSTS:
+        try:
+            readme = download_file(base + "ReadMe", cache=True)
+            dat = None
+            for name in ("gleamegc.dat.gz", "gleamegc.dat"):
+                try:
+                    dat = download_file(base + name, cache=True, show_progress=True)
+                    break
+                except Exception:
+                    pass
+            if dat is None:
+                raise IOError("gleamegc.dat not found")
+            print(f"  got it from {base}")
+            return Table.read(dat, readme=readme, format="ascii.cds")
+        except Exception as e:
+            print(f"  {base}: {e}")
     try:
-        readme = download_file(CDS_FTP + "ReadMe", cache=True)
-        for name in ("gleamegc.dat.gz", "gleamegc.dat"):
+        import pyvo
+        for url, table in TAP_SERVICES:
             try:
-                dat = download_file(CDS_FTP + name, cache=True, show_progress=True)
-                break
-            except Exception:
-                dat = None
-        if dat is None:
-            raise IOError("gleamegc.dat not found in the CDS archive")
-        return Table.read(dat, readme=readme, format="ascii.cds")
-    except Exception as e:
-        print(f"  CDS archive download failed ({e}); trying VizieR ...")
+                print(f"  TAP {url} ...")
+                svc = pyvo.dal.TAPService(url)
+                job = svc.submit_job(f"SELECT * FROM {table}", maxrec=400000)
+                job.run()
+                job.wait(phases=["COMPLETED", "ERROR", "ABORTED"], timeout=1800)
+                job.raise_if_error()
+                t = job.fetch_result().to_table()
+                print(f"  got {len(t)} rows from {url}")
+                return t
+            except Exception as e:
+                print(f"    failed: {e}")
+    except ImportError:
+        print("  pyvo not installed; skipping TAP")
     from astroquery.vizier import Vizier
-    v = Vizier(row_limit=-1, columns=["**"], timeout=600)
-    cats = v.get_catalogs("VIII/100")
-    keys = list(cats.keys())
-    print(f"  VizieR tables: {keys}")
-    key = next((k for k in keys if k.endswith("gleamegc")), keys[0])
-    return cats[key]
+    for server in VIZIER_MIRRORS:
+        try:
+            print(f"  VizieR {server} ...")
+            v = Vizier(row_limit=-1, columns=["**"], timeout=600, vizier_server=server)
+            cats = v.get_catalogs("VIII/100")
+            keys = list(cats.keys())
+            key = next((k for k in keys if k.endswith("gleamegc")), keys[0])
+            return cats[key]
+        except Exception as e:
+            print(f"    failed: {e}")
+    sys.exit("All download routes failed. Run the network checks in the README.")
 
 
 def _filled(col):
