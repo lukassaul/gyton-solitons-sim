@@ -686,15 +686,170 @@ def selftest():
     return passed
 
 
+# ----------------------------------------------------------------------------
+# Redshift-sweep test: a resonance at vacuum-frame nu0 absorbs, in band nu_b,
+# only light from sources behind the absorber distance 1 + z_a = nu0 / nu_b.
+# ----------------------------------------------------------------------------
+
+def band_residuals(freqs, S, E, cfg: Config):
+    """Per-source, per-band log residuals; each band left out of its own fit
+    together with neighbours within 10 MHz. Returns R, Sig [N, nbands]."""
+    N, nb = S.shape
+    R = np.full((N, nb), np.nan)
+    Sig = np.full((N, nb), np.nan)
+    for j, f in enumerate(freqs):
+        neigh = tuple(float(g) for g in freqs if abs(g - f) <= 10 and g != f)
+        c = Config(**{**asdict(cfg), "fit_min_mhz": 70.0, "exclude_from_fit": neigh})
+        r, sg, _ = fit_residuals(freqs, S, E, c, (float(f),))
+        R[:, j], Sig[:, j] = r[:, 0], sg[:, 0]
+    return R, Sig
+
+
+def step_fit(z, r, sg, za, min_side=80, clip=5.0):
+    """Fit r = a + b z + A H(z - za) (weighted); A is the extra dimming of
+    sources behind za. Errors scaled by sqrt(chi2/dof). Returns (A, sigma_A)."""
+    m = np.isfinite(r) & np.isfinite(sg) & (sg > 0)
+    z, r, sg = z[m], r[m], sg[m]
+    med = np.median(r); mad = 1.4826 * np.median(abs(r - med))
+    k = abs(r - med) < clip * max(mad, 1e-6)
+    z, r, sg = z[k], r[k], sg[k]
+    H = (z > za).astype(float)
+    if H.sum() < min_side or (1 - H).sum() < min_side:
+        return np.nan, np.nan
+    A = np.column_stack([np.ones_like(z), z, H])
+    w = 1 / sg ** 2
+    cov = np.linalg.inv(A.T @ (A * w[:, None]))
+    coef = cov @ (A.T @ (w * r))
+    chi2 = np.sum(w * (r - A @ coef) ** 2) / max(len(r) - 3, 1)
+    return float(coef[2]), float(np.sqrt(cov[2, 2] * max(chi2, 1.0)))
+
+
+def sweep(cfg: Config, freqs=None, S=None, E=None, z=None, plot=True,
+          nu0_grid=None, za_range=(0.02, 3.5), quiet=False):
+    """Map of step amplitude A(nu0, z_a) and its combination over z_a.
+
+    Uniform vacuum resonance at nu0: A < 0 in every band below nu0 (a stripe
+    across z_a). A resonance confined to a slab of distance: A < 0 only for
+    z_a inside the slab (a patch). A redshift-shuffled control calibrates the
+    look-elsewhere effect."""
+    if freqs is None:
+        freqs, S, E, z = load_spectra()
+    if nu0_grid is None:
+        nu0_grid = np.geomspace(80, 460, 70)
+    OUT.mkdir(exist_ok=True)
+    print("Per-band residuals ...", flush=True)
+    R, Sig = band_residuals(freqs, S, E, cfg)
+    rng = np.random.default_rng(cfg.seed + 11)
+    zs = rng.permutation(z)
+
+    def run(zz):
+        cells, comb = [], []
+        for nu0 in nu0_grid:
+            As, Es = [], []
+            for j, fb in enumerate(freqs):
+                if fb >= nu0:
+                    continue
+                za = nu0 / fb - 1
+                if not (za_range[0] <= za <= za_range[1]):
+                    continue
+                a, e = step_fit(zz, R[:, j], Sig[:, j], za)
+                if np.isfinite(a):
+                    cells.append(dict(nu0=float(nu0), band=float(fb), za=float(za), A=a, err=e))
+                    As.append(a); Es.append(e)
+            if As:
+                w = 1 / np.array(Es) ** 2
+                Am = float(np.sum(w * np.array(As)) / np.sum(w))
+                comb.append(dict(nu0=float(nu0), A=Am, err=float(1 / np.sqrt(np.sum(w))), nb=len(As)))
+        return cells, comb
+
+    cells, comb = run(z)
+    cells0, comb0 = run(zs)
+    sig = np.array([c["A"] / c["err"] for c in comb])
+    sig0 = np.array([c["A"] / c["err"] for c in comb0])
+    if not quiet:
+        print("\n  nu0 (MHz)  A_combined          sigma   bands")
+        for c, sg_ in zip(comb, sig):
+            flag = "  <--" if abs(sg_) > 3 else ""
+            print(f"  {c['nu0']:7.1f}   {c['A']:+.4f} +/- {c['err']:.4f}  {sg_:+5.1f}   {c['nb']}{flag}")
+    print(f"\n  data:     most negative {sig.min():+.1f} sigma at {comb[int(sig.argmin())]['nu0']:.0f} MHz;"
+          f" scatter {sig.std():.2f}")
+    print(f"  shuffled: most negative {sig0.min():+.1f} sigma; scatter {sig0.std():.2f}"
+          "  (the data must beat this to count)")
+    res = dict(config=asdict(cfg), combined=comb, combined_shuffled=comb0,
+               cells=cells, cells_shuffled=cells0)
+    with open(OUT / f"sweep{'_curved' if cfg.curved else ''}.json", "w") as fh:
+        json.dump(res, fh, indent=1, default=float)
+    if plot:
+        _plot_sweep(res, cfg)
+    return res
+
+
+def _plot_sweep(res, cfg):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    fig, (a1, a2) = plt.subplots(2, 1, figsize=(7.5, 7), sharex=True,
+                                 gridspec_kw=dict(height_ratios=[1, 1.3]))
+    for key, lab, st in [("combined", "data", dict(lw=1.6)),
+                         ("combined_shuffled", "redshifts shuffled", dict(lw=1, alpha=0.5))]:
+        x = [c["nu0"] for c in res[key]]
+        y = [c["A"] / c["err"] for c in res[key]]
+        a1.plot(x, y, marker=".", label=lab, **st)
+    a1.axhline(0, color="k", lw=0.6)
+    for v in (-3, 3):
+        a1.axhline(v, color="gray", lw=0.5, ls=":")
+    a1.set_ylabel("combined step / sigma\n(negative = absorption)")
+    a1.legend(fontsize=8)
+    c = res["cells"]
+    sc = a2.scatter([q["nu0"] for q in c], [q["za"] for q in c],
+                    c=[q["A"] / q["err"] for q in c], cmap="RdBu", vmin=-4, vmax=4, s=14)
+    fig.colorbar(sc, ax=a2, label="step / sigma")
+    a2.set_yscale("log")
+    a2.set_xscale("log")
+    a2.set_xlabel("vacuum-frame resonance frequency nu0 (MHz)")
+    a2.set_ylabel("absorber redshift z_a")
+    a2.set_title("uniform vacuum: blue vertical stripe; slab: blue patch", fontsize=9)
+    fig.tight_layout()
+    fig.savefig(OUT / f"sweep{'_curved' if cfg.curved else ''}.png", dpi=150)
+
+
+def synthetic_sweep(n=40000, nu0=150.0, depth=0.01, slab=None, seed=5, calib=0.03, noise=0.05):
+    """Synthetic sources absorbed by a narrow vacuum line at nu0: in band b,
+    sources behind z_a(b) = nu0/nu_b - 1 lose `depth`. Optional slab=(z1, z2)."""
+    f, S, E, z = synthetic(n=n, depth_per_z=0.0, seed=seed, calib=calib, noise=noise)
+    za = nu0 / f - 1
+    hit = (f[None, :] < nu0) & (z[:, None] > za[None, :])
+    if slab is not None:
+        hit &= (za[None, :] >= slab[0]) & (za[None, :] <= slab[1])
+    S = S * np.exp(-depth * hit)
+    return f, S, E, z
+
+
+def selftest_sweep():
+    cfg = Config(curved=True, n_boot=50)
+    grid = np.geomspace(90, 400, 30)
+    print("Null:")
+    r0 = sweep(cfg, *synthetic_sweep(depth=0.0), plot=False, nu0_grid=grid, quiet=True)
+    print("\nInjected 1% line at nu0 = 150 MHz:")
+    r1 = sweep(cfg, *synthetic_sweep(depth=0.01), plot=False, nu0_grid=grid, quiet=True)
+    s1 = np.array([c["A"] / c["err"] for c in r1["combined"]])
+    best = r1["combined"][int(s1.argmin())]["nu0"]
+    s0 = np.array([c["A"] / c["err"] for c in r0["combined"]])
+    ok = abs(best - 150) / 150 < 0.08 and s1.min() < -5 and abs(s0).max() < 4.5
+    print(f"\nrecovered nu0 = {best:.0f} MHz at {s1.min():+.1f} sigma; null max |sigma| {abs(s0).max():.1f}")
+    print("SWEEP SELFTEST", "PASSED" if ok else "FAILED")
+    return ok
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("cmd", choices=["download", "analyse", "scan", "selftest"])
+    p.add_argument("cmd", choices=["download", "analyse", "scan", "sweep", "selftest", "selftest-sweep"])
     p.add_argument("--curved", action="store_true", help="include curvature in the reference fit")
     p.add_argument("--source", choices=["auto", "heasarc"], default="auto",
                    help="download route; 'heasarc' skips all CDS services")
     a = p.parse_args()
     cfg = Config(curved=a.curved)
-    if a.cmd in ("analyse", "scan") and not (OUT / "redshifts.npz").exists():
+    if a.cmd in ("analyse", "scan", "sweep") and not (OUT / "redshifts.npz").exists():
         sys.exit("No downloaded data in out/; run 'download' first and check it finished.")
     if a.cmd == "download":
         download(cfg, a.source)
@@ -702,6 +857,10 @@ def main():
         analyse(cfg)
     elif a.cmd == "scan":
         scan(cfg)
+    elif a.cmd == "sweep":
+        sweep(cfg)
+    elif a.cmd == "selftest-sweep":
+        sys.exit(0 if selftest_sweep() else 1)
     else:
         sys.exit(0 if selftest() else 1)
 

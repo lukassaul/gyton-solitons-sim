@@ -24,6 +24,19 @@ python gleam_resonance.py analyse --curved
 
 The self-test injects a 1% per unit $z$ dip into 60k synthetic sources with per-band calibration errors, and recovers it at about $20\sigma$. The null slope is consistent with zero. Statistical sensitivity is about $4\times10^{-4}$ per unit $z$ for 60k sources; real redshift matches will be fewer.
 
+## Redshift-sweep test (`sweep`)
+
+If redshift accrues along the path, a resonance at vacuum-frame $\nu_0$ absorbs light observed in band $\nu_b$ only at absorber distance $1+z_a=\nu_0/\nu_b$, so only sources *behind* $z_a$ are dimmed. For each trial $\nu_0$ (80–460 MHz) and each band below it, `sweep` fits per-source residuals as $a+bz+A\,H(z-z_a)$. The linear term absorbs the smooth redshift systematics; $A<0$ is the extra dimming behind $z_a$. Steps are combined over bands for each $\nu_0$, and a redshift-shuffled run calibrates the look-elsewhere effect.
+
+- A uniform vacuum line shows as a negative stripe across all $z_a$ at one $\nu_0$ in `out/sweep_curved.png`.
+- A resonance confined to a slab of distance (or to some regions) shows as a patch.
+- `selftest-sweep` injects a 1% line at 150 MHz into synthetic data and recovers it at the right $\nu_0$.
+
+```
+python gleam_resonance.py selftest-sweep
+python gleam_resonance.py sweep --curved
+```
+
 ## Read before believing any result
 
 - **Intrinsic spectral curvature that evolves with redshift is the main systematic.** At higher $z$ the observed band samples higher rest-frame frequencies, so ordinary curved spectra produce a $z$-dependent low-frequency residual without any new physics. Checks:
