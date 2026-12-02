@@ -626,8 +626,9 @@ def main():
             log = load_daylog()
             burst_files = {Path(f).name.split("_")[1] for f in glob.glob(str(WIN / "burst_*.npz"))}
             keys = sorted(k for k, v in log.items()
-                          if (v.get("bursts") or k in burst_files) and v.get("v") != 3)
-            print(f"re-fetching {len(keys)} burst days (days with no bursts and days already redone are skipped)")
+                          if (v.get("bursts") or k in burst_files)
+                          and (v.get("v") != 3 or k not in burst_files))   # stale, or missing on this machine
+            print(f"re-fetching {len(keys)} burst days (days with no bursts and days already done here are skipped)")
             days = [dt.date(int(k[:4]), int(k[4:6]), int(k[6:])) for k in keys]
             fetch(None, None, a.keep_raw, days=days, force=True); return
         if a.from_candidates:
